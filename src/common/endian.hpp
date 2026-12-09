@@ -133,59 +133,59 @@ inline T readF(const unsigned char *data) noexcept
 // ===== Little-endian =====
 // Беззнаковые
 template <std::size_t N = 0>
-inline constexpr auto readU8LE = &readU<std::uint8_t, false, N>;
+inline constexpr auto readU8LE = readU<std::uint8_t, false, N>;
 template <std::size_t N = 0>
-inline constexpr auto readU16LE = &readU<std::uint16_t, false, N>;
+inline constexpr auto readU16LE = readU<std::uint16_t, false, N>;
 template <std::size_t N = 0>
-inline constexpr auto readU32LE = &readU<std::uint32_t, false, N>;
+inline constexpr auto readU32LE = readU<std::uint32_t, false, N>;
 template <std::size_t N = 0>
-inline constexpr auto readU64LE = &readU<std::uint64_t, false, N>;
+inline constexpr auto readU64LE = readU<std::uint64_t, false, N>;
 // Знаковые
 template <std::size_t N = 0>
-inline constexpr auto readI8LE = &readI<std::int8_t, false, N>;
+inline constexpr auto readI8LE = readI<std::int8_t, false, N>;
 template <std::size_t N = 0>
-inline constexpr auto readI16LE = &readI<std::int16_t, false, N>;
+inline constexpr auto readI16LE = readI<std::int16_t, false, N>;
 template <std::size_t N = 0>
-inline constexpr auto readI32LE = &readI<std::int32_t, false, N>;
+inline constexpr auto readI32LE = readI<std::int32_t, false, N>;
 template <std::size_t N = 0>
-inline constexpr auto readI64LE = &readI<std::int64_t, false, N>;
+inline constexpr auto readI64LE = readI<std::int64_t, false, N>;
 // Плавающая точка
 template <std::size_t N = 0>
-inline constexpr auto readF32LE = &readF<float, false, N>;
+inline constexpr auto readF32LE = readF<float, false, N>;
 template <std::size_t N = 0>
-inline constexpr auto readF64LE = &readF<double, false, N>;
+inline constexpr auto readF64LE = readF<double, false, N>;
 
 // ===== Big-endian =====
 template <std::size_t N = 0>
-inline constexpr auto readU8BE = &readU<std::uint8_t, true, N>;
+inline constexpr auto readU8BE = readU<std::uint8_t, true, N>;
 template <std::size_t N = 0>
-inline constexpr auto readU16BE = &readU<std::uint16_t, true, N>;
+inline constexpr auto readU16BE = readU<std::uint16_t, true, N>;
 template <std::size_t N = 0>
-inline constexpr auto readU32BE = &readU<std::uint32_t, true, N>;
+inline constexpr auto readU32BE = readU<std::uint32_t, true, N>;
 template <std::size_t N = 0>
-inline constexpr auto readU64BE = &readU<std::uint64_t, true, N>;
+inline constexpr auto readU64BE = readU<std::uint64_t, true, N>;
 
 template <std::size_t N = 0>
-inline constexpr auto readI8BE = &readI<std::int8_t, true, N>;
+inline constexpr auto readI8BE = readI<std::int8_t, true, N>;
 template <std::size_t N = 0>
-inline constexpr auto readI16BE = &readI<std::int16_t, true, N>;
+inline constexpr auto readI16BE = readI<std::int16_t, true, N>;
 template <std::size_t N = 0>
-inline constexpr auto readI32BE = &readI<std::int32_t, true, N>;
+inline constexpr auto readI32BE = readI<std::int32_t, true, N>;
 template <std::size_t N = 0>
-inline constexpr auto readI64BE = &readI<std::int64_t, true, N>;
+inline constexpr auto readI64BE = readI<std::int64_t, true, N>;
 
 template <std::size_t N = 0>
-inline constexpr auto readF32BE = &readF<float, true, N>;
+inline constexpr auto readF32BE = readF<float, true, N>;
 template <std::size_t N = 0>
-inline constexpr auto readF64BE = &readF<double, true, N>;
+inline constexpr auto readF64BE = readF<double, true, N>;
 
 #ifdef __SIZEOF_INT128__
 template <std::size_t N = 0>
-inline constexpr auto readU128LE = &readU<unsigned __int128, false, N>;
+inline constexpr auto readU128LE = readU<unsigned __int128, false, N>;
 template <std::size_t N = 0>
-inline constexpr auto readU128BE = &readU<unsigned __int128, true, N>;
+inline constexpr auto readU128BE = readU<unsigned __int128, true, N>;
 template <std::size_t N = 0>
-inline constexpr auto readI128LE = &readI<__int128, false, N>;
+inline constexpr auto readI128LE = readI<__int128, false, N>;
 template <std::size_t N = 0>
-inline constexpr auto readI128BE = &readI<__int128, true, N>;
+inline constexpr auto readI128BE = readI<__int128, true, N>;
 #endif
