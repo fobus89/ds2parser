@@ -8,7 +8,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_executable(ds2parser src/main.cpp)
 
-target_include_directories(ds2parser PRIVATE src/common)
+target_include_directories(ds2parser PRIVATE 
+    src/common src/manifest src/scripts_obsp src/catalog src/upak)
+
+# zlib: распаковка пакетов .obp из media.upak
+find_package(ZLIB REQUIRED)
+target_link_libraries(ds2parser PRIVATE ZLIB::ZLIB)
 
 if(MSVC)
     # /utf-8: русские комментарии в исходниках
