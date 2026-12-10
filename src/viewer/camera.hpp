@@ -26,9 +26,11 @@ namespace viewer
             distance = radius / std::sin(fovY / 2) * 1.1f;
         }
 
+        // dx, dy — сдвиг мыши. Модель поворачивается вслед за мышью: тянешь вправо — ближняя
+        // сторона уходит вправо (камера при этом облетает модель влево), тянешь вниз — видно верх.
         void rotate(float dx, float dy) noexcept
         {
-            yaw -= dx * 0.008f;
+            yaw += dx * 0.008f;
             pitch = std::clamp(pitch + dy * 0.008f, -1.5f, 1.5f);
         }
 
