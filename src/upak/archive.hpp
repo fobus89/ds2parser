@@ -22,14 +22,17 @@ namespace upak
 
         [[nodiscard]] std::size_t size() const noexcept { return file_.size(); }
 
-        // пакет, начинающийся на offset; живёт, пока жив архив
-        [[nodiscard]] Package package(std::uint64_t offset) const
+        // байты архива от offset до конца; живут, пока жив архив
+        [[nodiscard]] std::span<const unsigned char> bytesFrom(std::uint64_t offset) const
         {
             if (offset >= file_.size())
                 throw std::out_of_range("upak: смещение пакета " + std::to_string(offset) + " за концом архива " +
                                         std::to_string(file_.size()));
-            return Package{file_.bytes().subspan(static_cast<std::size_t>(offset))};
+            return file_.bytes().subspan(static_cast<std::size_t>(offset));
         }
+
+        // пакет, начинающийся на offset; живёт, пока жив архив
+        [[nodiscard]] Package package(std::uint64_t offset) const { return Package{bytesFrom(offset)}; }
 
     private:
         MappedFile file_;

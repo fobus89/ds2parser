@@ -1,11 +1,13 @@
 #include "catalog.hpp"
 #include "asset_query.hpp"
+#include "model_exporter.hpp"
 #include "media.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
 #include <print>
 #include <format>
 #include <string>
@@ -22,6 +24,7 @@ namespace
     constexpr const char *kManifestPath = "/Users/xotamxudoyberganov/dev/cpp/ds2parser/manifest.bin";
     constexpr const char *kMediaPath =
         "/Users/xotamxudoyberganov/dev/cpp/d2_asset_parser_cpp/extracting_files/media.upak";
+    constexpr const char *kExportDir = "/Users/xotamxudoyberganov/dev/cpp/ds2parser/build/export";
 
     void printSummary(const obsp::ScriptsObsp &scripts)
     {
@@ -127,6 +130,28 @@ namespace
         std::println("  анимаций: {}{}", anims.size(), anims.empty() ? "" : ", например " + anims.front()->name);
     }
 
+    // Модель → файл .glb в kExportDir; открывается в Blender (File → Import → glTF 2.0)
+    void exportModel(const catalog::Catalog &cat, std::string_view name)
+    {
+        upak::Media media{kMediaPath, cat.manifest()};
+        gltf::ModelExporter exporter{cat, media};
+        std::filesystem::create_directories(kExportDir);
+        const auto path = std::filesystem::path{kExportDir} / (std::string(name) + ".glb");
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto result = exporter.exportModel(name, path);
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+        std::println("Экспорт {} → {}", name, path.string());
+        std::println("  частей {}, вершин {}, треугольников {}, текстур {}, файл {:.1f} МБ, {:.0f} мс", result.parts,
+                     result.vertices, result.triangles, result.textures,
+                     static_cast<double>(result.fileBytes) / (1024.0 * 1024.0), ms);
+        for (const auto &part : result.skipped)
+            std::println("  пропущено: {}", part);
+        for (const auto &warning : result.warnings)
+            std::println("  ! {}", warning);
+    }
+
     // 4. Данные: по строке на каждую запись (их тысячи)
     [[maybe_unused]] void printDataBlocks(const obsp::ScriptsObsp &scripts)
     {
@@ -166,6 +191,8 @@ try
     printQuery(cat, "Death", Select::Animations, "только анимации");
     printQuery(cat, "Death", Select::Meshes | Select::Textures, "меши + текстуры");
     printQuery(cat, "Death", Select::All, "всё");
+
+    exportModel(cat, "Death");
 
     // printDataBlocks(cat.scripts());
 

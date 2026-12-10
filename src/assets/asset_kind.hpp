@@ -10,7 +10,7 @@ namespace assets
     enum class AssetKind : std::uint8_t
     {
         Description, // BOD класса Object3D: части модели, скелет, MeshName
-        Mesh,        // меш части (RAW, формат ещё не разобран)
+        Mesh,        // меш (RAW без подписи, см. src/mesh)
         Material,    // BOD класса Material: шейдер и текстуры
         Texture,     // DDS
         Animation,   // ANM

@@ -1,9 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -12,7 +14,9 @@
 
 #include "archive.hpp"
 #include "manifest.hpp"
+#include "name_hash.hpp"
 #include "package.hpp"
+#include "package_header.hpp"
 #include "resource_entry.hpp"
 #include "resource_kind.hpp"
 
@@ -119,6 +123,23 @@ namespace upak
             return out;
         }
 
+        // Все пакеты архива, в которых есть ресурс с таким именем, — по индексу всего архива.
+        // Индекс (хеш имени → пакет) строится один раз при первом вызове: у каждого пакета
+        // читаются только заголовок и список хешей, сами пакеты не открываются и не распаковываются.
+        [[nodiscard]] std::vector<const manifest::PackageEntry *> packagesWith(std::string_view resourceName)
+        {
+            if (index_.empty())
+                buildIndex();
+            const auto hash = resourceNameHash(resourceName);
+            const auto [first, last] = std::ranges::equal_range(index_, hash, {}, &IndexEntry::hash);
+            std::vector<const manifest::PackageEntry *> out;
+            for (const auto &entry : std::ranges::subrange(first, last))
+                if (out.empty() || out.back() != entry.package)
+                    out.push_back(entry.package);
+            return out;
+        }
+
+        [[nodiscard]] std::size_t indexSize() const noexcept { return index_.size(); }
         [[nodiscard]] std::size_t openedCount() const noexcept { return opened_.size(); }
 
         // сколько распакованных байт держат все открытые пакеты
@@ -131,9 +152,34 @@ namespace upak
         }
 
     private:
+        struct IndexEntry
+        {
+            std::uint64_t hash = 0;
+            const manifest::PackageEntry *package = nullptr;
+        };
+
+        void buildIndex()
+        {
+            for (const auto &pkg : manifest_.packages())
+            {
+                if (!holds(pkg))
+                    continue;
+                FileReader r{archive_.bytesFrom(pkg.archiveOffset)};
+                const PackageHeader header{r};
+                r.skip(std::size_t{header.referenceCount} * 8);
+                for (std::uint32_t i = 0; i < header.resourceCount; ++i)
+                    index_.push_back({r.read_le<std::uint64_t>(), &pkg});
+            }
+            // сортировка по хешу, внутри хеша — по порядку пакетов в manifest.bin
+            std::ranges::sort(index_, [](const IndexEntry &a, const IndexEntry &b) {
+                return a.hash != b.hash ? a.hash < b.hash : a.package < b.package;
+            });
+        }
+
         Archive archive_;
         const manifest::Manifest &manifest_;
         std::uint8_t archiveId_ = kMediaArchiveId;
         std::unordered_map<std::uint16_t, std::unique_ptr<Package>> opened_;
+        std::vector<IndexEntry> index_; // отсортирован по хешу; пуст, пока не понадобился
     };
 } // namespace upak

@@ -1,21 +1,25 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <functional>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #include "asset.hpp"
 #include "asset_kind.hpp"
 #include "bod_document.hpp"
 #include "catalog.hpp"
+#include "material.hpp"
 #include "media.hpp"
+#include "mesh.hpp"
 #include "model_assets.hpp"
+#include "part_visual.hpp"
 
 namespace assets
 {
@@ -26,20 +30,18 @@ namespace assets
     //   auto both     = query.select("Death", assets::Select::Meshes | assets::Select::Animations);
     //
     // Связи (каждая — поиск по хешу имени, без перебора архива):
-    //   модель ─Visual, AttachVisuals────────→ часть "пакет/имя"
-    //   часть  ─то же имя, BOD Object3D──────→ описание части
-    //   часть  ─то же имя, RAW───────────────→ меш
-    //   меш    ─имена материалов внутри меша─→ BOD Material
-    //   материал ─TextureParameter.Value─────→ DDS
-    //   модель ─AnimationArray.AnimationLists→ AnimationList (scripts.obsp) ─AnimationName→ ANM
+    //   модель   ─Visual, AttachVisuals────────→ часть "пакет/имя"
+    //   часть    ─то же имя, BOD Object3D──────→ описание части
+    //   описание ─Visuals: MeshName────────────→ меш (нет описания — меш с именем части)
+    //   меш      ─Part::materials (MeshID)─────→ BOD Material
+    //   материал ─TextureParameter.Value───────→ DDS
+    //   модель   ─AnimationArray.AnimationLists→ AnimationList (scripts.obsp) ─AnimationName→ ANM
     //
-    // Ресурс ищется в своём пакете, а если его там нет — в зависимостях пакета (manifest.bin).
+    // Ресурс ищется в своём пакете, потом в зависимостях пакета (manifest.bin), потом по индексу
+    // всего архива — и берётся оттуда, только если имя встречается ровно в одном пакете.
     // Читается только то, что нужно для выбранного: для Animations меши не трогаются,
-    // для Textures меши и материалы читаются, но в результат не попадают.
-    //
-    // Пока формат меша не разобран, имена материалов берутся из строк вида FF, u16 длина, текст
-    // внутри меша. Принимается только имя, для которого в пакете есть BOD класса Material,
-    // поэтому кости и прочие строки меша не проходят.
+    // для Textures описания, меши и материалы читаются, но в результат не попадают.
+    // У меша читается только начало (описания частей) — вершины остаются нетронутыми.
     class AssetQuery
     {
     public:
@@ -56,7 +58,9 @@ namespace assets
 
         [[nodiscard]] ModelAssets select(const catalog::Entry &model, Select what)
         {
-            Run run{{&model, {}, {}}, what, {}};
+            Run run;
+            run.out.model = &model;
+            run.what = what;
             if (!model.package)
                 throw std::runtime_error("assets: у модели " + model.name + " нет пакета в manifest.bin");
 
@@ -74,22 +78,34 @@ namespace assets
         }
 
     private:
+        static constexpr std::size_t kNotSelected = static_cast<std::size_t>(-1);
+
         struct Run
         {
             ModelAssets out;
-            Select what;
-            std::unordered_set<const upak::ResourceEntry *> seen; // один ресурс — одна строка результата
+            Select what = Select::None;
+            std::unordered_map<const upak::ResourceEntry *, std::size_t> seen; // ресурс → номер в результате
         };
 
         using Predicate = std::function<bool(std::span<const unsigned char>)>;
 
-        void add(Run &run, AssetKind kind, std::string name, std::string via, const upak::FoundResource &res)
+        // Добавляет ресурс в результат (один раз) и связь от parent к нему.
+        // Возвращает номер ресурса или kNotSelected, если этот вид не выбран.
+        std::size_t add(Run &run, AssetKind kind, std::string name, std::string via, const upak::FoundResource &res,
+                        std::size_t parent = kNotSelected)
         {
-            if (has(run.what, selectFor(kind)) && run.seen.insert(res.entry).second)
+            if (!has(run.what, selectFor(kind)))
+                return kNotSelected;
+            auto [it, isNew] = run.seen.try_emplace(res.entry, run.out.assets.size());
+            if (isNew)
                 run.out.assets.push_back({kind, std::move(name), std::move(via), res});
+            if (parent != kNotSelected)
+                run.out.links.push_back({parent, it->second});
+            return it->second;
         }
 
-        // Ресурс по имени и типу: в pkg, затем в его зависимостях из manifest.bin.
+        // Ресурс по имени и типу: в pkg, затем в его зависимостях из manifest.bin,
+        // затем по индексу всего архива (если имя есть ровно в одном пакете).
         // accept — дополнительная проверка данных (например, класс BOD).
         std::optional<upak::FoundResource> findNear(const manifest::PackageEntry &pkg, std::string_view name,
                                                     upak::ResourceKind kind, const Predicate &accept = {})
@@ -112,16 +128,25 @@ namespace assets
             for (const auto *dep : media_.dependencies(pkg))
                 if (auto r = look(*dep))
                     return r;
+
+            // По индексу всего архива — только если имя встречается ровно в одном пакете.
+            // Если пакетов несколько, не гадаем (и не распаковываем их все ради проверки).
+            if (const auto owners = media_.packagesWith(name); owners.size() == 1)
+                return look(*owners.front());
             return std::nullopt;
         }
 
-        // "armor/base_bodya" → пакет armor и имя base_bodya; "death" → пакет модели
+        // "armor/base_bodya" → пакет armor и имя base_bodya; "death" → пакет модели.
+        // Имя пакета в описаниях бывает с большой буквы ("Absolom/absolom_body"), в manifest.bin — всегда с маленькой.
         std::pair<const manifest::PackageEntry *, std::string_view> splitPart(const Run &run, std::string_view part) const
         {
             const auto slash = part.find('/');
             if (slash == std::string_view::npos)
                 return {run.out.model->package, part};
-            return {cat_.manifest().findPackage(part.substr(0, slash)), part.substr(slash + 1)};
+            std::string package(part.substr(0, slash));
+            for (auto &c : package)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return {cat_.manifest().findPackage(package), part.substr(slash + 1)};
         }
 
         static std::string rootClass(std::span<const unsigned char> bod)
@@ -146,54 +171,91 @@ namespace assets
                 return;
             }
 
-            if (has(run.what, Select::Descriptions))
+            // описание части говорит, какие меши и какие их части нужны
+            std::vector<PartVisual> visuals;
+            auto descriptionIndex = kNotSelected;
+            const auto description = findNear(*pkg, name, upak::ResourceKind::Bod, classIs("Object3D"));
+            if (description)
             {
-                if (const auto d = findNear(*pkg, name, upak::ResourceKind::Bod, classIs("Object3D")))
-                    add(run, AssetKind::Description, std::string(name), part, *d);
-                else
-                    run.out.missing.push_back("описание части " + part);
+                descriptionIndex = add(run, AssetKind::Description, std::string(name), part, *description);
+                FileReader r{description->data()};
+                visuals = readPartVisuals(obsp::bod::Document::parse(r));
             }
+            else if (has(run.what, Select::Descriptions))
+                run.out.missing.push_back("описание части " + part);
 
             if (!has(run.what, Select::Meshes | Select::Materials | Select::Textures))
                 return;
-            const auto mesh = findNear(*pkg, name, upak::ResourceKind::Raw);
-            if (!mesh)
-            {
-                run.out.missing.push_back("меш части " + part);
-                return;
-            }
-            add(run, AssetKind::Mesh, std::string(name), part, *mesh);
 
-            if (has(run.what, Select::Materials | Select::Textures))
-                for (const auto &material : stringsInMesh(mesh->data()))
-                    if (const auto m = findNear(*mesh->package, material, upak::ResourceKind::Bod, classIs("Material")))
-                    {
-                        add(run, AssetKind::Material, material, part, *m);
-                        if (has(run.what, Select::Textures))
-                            joinTextures(run, material, *m);
-                    }
+            // Описание есть, а строк Visuals в нём нет — у части нет меша: это помощник из одних
+            // узлов и физики (target_helper). Меш с именем части ищем, только когда описания нет вовсе.
+            std::vector<std::string> meshNames;
+            for (const auto &visual : visuals)
+                if (std::ranges::find(meshNames, visual.meshName) == meshNames.end())
+                    meshNames.push_back(visual.meshName);
+            if (!description)
+                meshNames.emplace_back(name);
+
+            for (const auto &meshName : meshNames)
+            {
+                const auto found = findNear(description ? *description->package : *pkg, meshName,
+                                            upak::ResourceKind::Raw, mesh::Mesh::looksLike);
+                if (!found)
+                {
+                    run.out.missing.push_back("меш " + meshName + " (часть " + part + ")");
+                    continue;
+                }
+                const auto meshIndex = add(run, AssetKind::Mesh, meshName, part, *found, descriptionIndex);
+                if (has(run.what, Select::Materials | Select::Textures))
+                    joinMaterials(run, meshName, *found, meshIndex, visuals);
+            }
         }
 
-        void joinTextures(Run &run, const std::string &material, const upak::FoundResource &res)
+        // материалы тех частей меша, которые названы в описании (нет описания — всех частей)
+        void joinMaterials(Run &run, const std::string &meshName, const upak::FoundResource &found,
+                           std::size_t meshIndex, const std::vector<PartVisual> &visuals)
+        {
+            const mesh::Mesh parsed{found.data()};
+            std::vector<std::string> names;
+            for (std::size_t i = 0; i < parsed.parts.size(); ++i)
+            {
+                const bool used = visuals.empty() || std::ranges::any_of(visuals, [&](const PartVisual &v) {
+                                      return v.meshId == i && v.meshName == meshName;
+                                  });
+                if (!used)
+                    continue;
+                for (const auto &range : parsed.parts[i].materials)
+                    if (std::ranges::find(names, range.name) == names.end())
+                        names.push_back(range.name);
+            }
+
+            for (const auto &name : names)
+            {
+                const auto m = findNear(*found.package, name, upak::ResourceKind::Bod, classIs("Material"));
+                if (!m)
+                {
+                    run.out.missing.push_back("материал " + name + " (меш " + meshName + ")");
+                    continue;
+                }
+                const auto materialIndex = add(run, AssetKind::Material, name, meshName, *m, meshIndex);
+                if (has(run.what, Select::Textures))
+                    joinTextures(run, name, *m, materialIndex);
+            }
+        }
+
+        void joinTextures(Run &run, const std::string &materialName, const upak::FoundResource &res,
+                          std::size_t materialIndex)
         {
             FileReader r{res.data()};
-            const auto doc = obsp::bod::Document::parse(r);
-            const auto *root = doc.rootObject();
-            const auto *params = root ? root->find("Parameters") : nullptr;
-            if (!params)
-                return;
-            for (const auto &item : params->items)
+            const material::Material parsed{obsp::bod::Document::parse(r)};
+            for (const auto &[parameter, texture] : parsed.textures)
             {
-                const auto *p = doc.resolve(item);
-                if (!p || p->className.name != "TextureParameter")
+                if (texture.empty())
                     continue;
-                const auto *value = p->find("Value");
-                if (!value || !value->isText() || value->text.empty())
-                    continue;
-                if (const auto t = findNear(*res.package, value->text, upak::ResourceKind::Dds))
-                    add(run, AssetKind::Texture, value->text, material, *t);
+                if (const auto t = findNear(*res.package, texture, upak::ResourceKind::Dds))
+                    add(run, AssetKind::Texture, texture, materialName, *t, materialIndex);
                 else
-                    run.out.missing.push_back("текстура " + value->text + " (материал " + material + ")");
+                    run.out.missing.push_back("текстура " + texture + " (материал " + materialName + ")");
             }
         }
 
@@ -254,29 +316,6 @@ namespace assets
             if (const auto mark = text.find(" ("); mark != std::string_view::npos)
                 text = text.substr(0, mark);
             return std::string(text);
-        }
-
-        // Строки FF, u16 длина, текст внутри меша, без повторов, в порядке появления.
-        static std::vector<std::string> stringsInMesh(std::span<const unsigned char> mesh)
-        {
-            std::vector<std::string> out;
-            std::unordered_set<std::string> seen;
-            for (std::size_t i = 0; i + 3 < mesh.size(); ++i)
-            {
-                if (mesh[i] != 0xFF)
-                    continue;
-                const std::size_t length = mesh[i + 1] | (std::size_t{mesh[i + 2]} << 8);
-                if (length < 2 || length > 128 || i + 3 + length > mesh.size())
-                    continue;
-                const auto text = mesh.subspan(i + 3, length);
-                if (!std::ranges::all_of(text, [](unsigned char c) { return c > 0x20 && c < 0x7F; }))
-                    continue;
-                std::string s(text.begin(), text.end());
-                if (seen.insert(s).second)
-                    out.push_back(std::move(s));
-                i += 2 + length;
-            }
-            return out;
         }
 
         const catalog::Catalog &cat_;

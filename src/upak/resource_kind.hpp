@@ -8,13 +8,15 @@
 namespace upak
 {
     // Тип ресурса определяется по первым байтам распакованных данных.
-    // У меша своей подписи нет — он попадает в Raw.
+    // У меша своей подписи нет — он попадает в Raw (проверка: mesh::Mesh::looksLike).
+    // В Raw попадает и физика Havok — у неё внутри видны имена вроде hkpShape.
     enum class ResourceKind : std::uint8_t
     {
         Bod, // "BOD"  — объект (как в scripts.obsp)
         Anm, // "ANM"  — анимация
         Dds, // "DDS " — текстура
         Loc, // "LOC"
+        Smf, // "SMF\0" — лежит рядом с мешем под тем же именем; формат не разобран
         Raw, // без подписи: меш и прочее
     };
 
@@ -31,6 +33,8 @@ namespace upak
             return ResourceKind::Dds;
         if (starts("LOC"))
             return ResourceKind::Loc;
+        if (starts(std::string_view{"SMF\0", 4}))
+            return ResourceKind::Smf;
         return ResourceKind::Raw;
     }
 
@@ -42,6 +46,7 @@ namespace upak
         case ResourceKind::Anm: return "ANM";
         case ResourceKind::Dds: return "DDS";
         case ResourceKind::Loc: return "LOC";
+        case ResourceKind::Smf: return "SMF";
         case ResourceKind::Raw: return "RAW";
         }
         return "?";
