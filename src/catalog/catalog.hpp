@@ -39,6 +39,18 @@ namespace catalog
         [[nodiscard]] const manifest::Manifest &manifest() const noexcept { return manifest_; }
         [[nodiscard]] const std::vector<Entry> &entries() const noexcept { return entries_; }
 
+        // Описание модели целиком (BOD-документ): Visual, AttachVisuals, AnimationArray и всё остальное.
+        // Читается заново при каждом вызове — в памяти каталога хранятся только строки.
+        [[nodiscard]] std::optional<obsp::bod::Document> description(const Entry &e) const
+        {
+            if (!e.classRecord)
+                return scripts_.bod(*e.descriptionRecord);
+            auto desc = resolve(*e.classRecord);
+            if (!desc)
+                return std::nullopt;
+            return std::move(desc->document);
+        }
+
         // записи, которые не удалось разобрать, с причиной
         [[nodiscard]] const std::vector<std::string> &diagnostics() const noexcept { return diagnostics_; }
 

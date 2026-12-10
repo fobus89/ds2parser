@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -47,6 +48,14 @@ namespace upak
         {
         }
 
+        [[nodiscard]] const manifest::Manifest &manifest() const noexcept { return manifest_; }
+
+        // лежит ли пакет в этом архиве
+        [[nodiscard]] bool holds(const manifest::PackageEntry &pkg) const noexcept
+        {
+            return pkg.inArchive() && pkg.archiveId == archiveId_;
+        }
+
         // открыть пакет (один раз; дальше — из кэша)
         [[nodiscard]] const Package &package(const manifest::PackageEntry &pkg)
         {
@@ -86,7 +95,40 @@ namespace upak
             return out;
         }
 
+        // Ресурс с этим именем и этого типа в пакете; nullopt — нет.
+        // Пакеты не из этого архива пропускаются (nullopt), а не ошибка: так удобнее искать по списку пакетов.
+        [[nodiscard]] std::optional<FoundResource> find(const manifest::PackageEntry &pkg, std::string_view name,
+                                                        ResourceKind kind)
+        {
+            if (!holds(pkg))
+                return std::nullopt;
+            const auto &opened = package(pkg);
+            for (const auto *entry : opened.find(name))
+                if (const auto k = opened.kind(*entry); k == kind)
+                    return FoundResource{&pkg, &opened, entry, k};
+            return std::nullopt;
+        }
+
+        // зависимости пакета из manifest.bin (PackageEntry::dependencies), которые лежат в этом архиве
+        [[nodiscard]] std::vector<const manifest::PackageEntry *> dependencies(const manifest::PackageEntry &pkg) const
+        {
+            std::vector<const manifest::PackageEntry *> out;
+            for (const auto id : pkg.dependencies)
+                if (const auto *dep = manifest_.findPackage(id); dep && holds(*dep))
+                    out.push_back(dep);
+            return out;
+        }
+
         [[nodiscard]] std::size_t openedCount() const noexcept { return opened_.size(); }
+
+        // сколько распакованных байт держат все открытые пакеты
+        [[nodiscard]] std::size_t cachedBytes() const noexcept
+        {
+            std::size_t n = 0;
+            for (const auto &[id, pkg] : opened_)
+                n += pkg->cachedBytes();
+            return n;
+        }
 
     private:
         Archive archive_;

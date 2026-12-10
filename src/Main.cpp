@@ -1,4 +1,5 @@
 #include "catalog.hpp"
+#include "asset_query.hpp"
 #include "media.hpp"
 
 #include <algorithm>
@@ -87,34 +88,43 @@ namespace
         }
     }
 
-    // Достаём из media.upak основной меш и все части одной модели
-    void printModelResources(const catalog::Catalog &cat, upak::Media &media, std::string_view name)
+    // Запрос к ресурсам модели: что выбрано, сколько нашлось, сколько распаковано.
+    // Каждый запрос — на свежем Media, чтобы было видно, что читается только нужное.
+    void printQuery(const catalog::Catalog &cat, std::string_view name, assets::Select what, std::string_view label)
     {
-        const auto found = cat.search(name);
-        if (found.empty() || !found.front()->package)
-        {
-            std::println("Модель {} не найдена", name);
-            return;
-        }
-        const auto &e = *found.front();
-        std::println("Модель {} [{}], пакет {}:", e.name, e.descriptionClass, e.package->name);
+        upak::Media media{kMediaPath, cat.manifest()};
+        assets::AssetQuery query{cat, media};
 
-        std::vector<std::string> names{e.visual};
-        names.insert(names.end(), e.attachments.begin(), e.attachments.end());
-        for (const auto &part : names)
-        {
-            const auto t0 = std::chrono::steady_clock::now();
-            const auto resources = media.resolve(part, *e.package);
-            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto result = query.select(name, what);
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
-            std::string kinds;
-            for (const auto &r : resources)
-                kinds += std::format("{}{} #{} {} байт", kinds.empty() ? "" : ", ", upak::kindName(r.kind),
-                                     r.entry->index, r.entry->size);
-            std::println("  {:<22} пакет {:<8} {:>8.1f} мс  [{}]", part, resources.empty() ? "?" : resources.front().package->name,
-                         ms, resources.empty() ? "не найдено" : kinds);
-        }
-        std::println("Открыто пакетов: {}", media.openedCount());
+        std::string counts;
+        for (const auto kind : {assets::AssetKind::Description, assets::AssetKind::Mesh, assets::AssetKind::Material,
+                                assets::AssetKind::Texture, assets::AssetKind::Animation})
+            if (const auto n = result.count(kind))
+                counts += std::format("{}{} {}", counts.empty() ? "" : ", ", assets::kindName(kind), n);
+
+        std::println("{} [{}]: {} | {:.0f} мс, пакетов открыто {}, распаковано {:.1f} МБ, не найдено связей {}", name,
+                     label, counts.empty() ? "пусто" : counts, ms, media.openedCount(),
+                     static_cast<double>(media.cachedBytes()) / (1024.0 * 1024.0), result.missing.size());
+        for (std::size_t i = 0; i < result.missing.size() && i < 3; ++i)
+            std::println("    ! {}", result.missing[i]);
+    }
+
+    // Все ресурсы модели построчно (без анимаций — их сотни)
+    void printModelAssets(const catalog::Catalog &cat, std::string_view name)
+    {
+        upak::Media media{kMediaPath, cat.manifest()};
+        assets::AssetQuery query{cat, media};
+        const auto result = query.select(name, assets::Select::All);
+        std::println("Ресурсы модели {}:", name);
+        for (const auto &a : result.assets)
+            if (a.kind != assets::AssetKind::Animation)
+                std::println("  {:<9} {:<24} пакет {:<8} #{:<5} {:>8} байт  ← {}", assets::kindName(a.kind), a.name,
+                             a.resource.package->name, a.resource.entry->index, a.resource.entry->size, a.via);
+        const auto anims = result.of(assets::AssetKind::Animation);
+        std::println("  анимаций: {}{}", anims.size(), anims.empty() ? "" : ", например " + anims.front()->name);
     }
 
     // 4. Данные: по строке на каждую запись (их тысячи)
@@ -148,8 +158,14 @@ try
     printPackageLinks(cat.scripts(), cat.manifest());
     printCatalog(cat);
 
-    upak::Media media{kMediaPath, cat.manifest()};
-    printModelResources(cat, media, "Death");
+    printModelAssets(cat, "Death");
+
+    using assets::Select;
+    printQuery(cat, "Death", Select::Meshes, "только меши");
+    printQuery(cat, "Death", Select::Textures, "только текстуры");
+    printQuery(cat, "Death", Select::Animations, "только анимации");
+    printQuery(cat, "Death", Select::Meshes | Select::Textures, "меши + текстуры");
+    printQuery(cat, "Death", Select::All, "всё");
 
     // printDataBlocks(cat.scripts());
 

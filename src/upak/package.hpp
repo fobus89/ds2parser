@@ -23,18 +23,19 @@ namespace upak
     // Пакет .obp: заголовок, список ресурсов и сжатые данные.
     //
     // После заголовка (46 байт):
-    //   referenceCount × u64   хеши имён пакетов, на которые ссылается этот (nameHash имени пакета)
+    //   referenceCount × u64   назначение не установлено (с хешами имён пакетов из manifest.bin не совпадают)
     //   resourceCount × u64    хеши имён ресурсов (resourceNameHash)
     //   ...                    до tableOffset — данные, назначение которых не установлено
     // На tableOffset (tableLength байт):
     //   resourceCount × (u32 size, u32 metadataLength, metadata)
-    //   resourceCount × u32    назначение не установлено
+    //   resourceCount × u32    blockOffset (см. ResourceEntry)
     // На dataOffset — блоки: u32 размер после распаковки, затем zlib-поток.
-    //   Распакованные блоки подряд дают данные всех ресурсов в порядке таблицы.
-    //   У пакета death блок один: 28 МБ сжатых → 46 МБ данных.
+    //   blockLayout 0: блок один, в нём данные всех ресурсов подряд в порядке таблицы;
+    //   blockLayout 1: блок на ресурс, блок ресурса i начинается на blockOffset[i].
     //
     // Пакет не владеет байтами: они лежат в отображённом в память media.upak.
-    // Распаковка тяжёлая, поэтому делается один раз — при первом запросе данных.
+    // Распаковка ленивая: при одном блоке — весь пакет при первом запросе,
+    // при блоке на ресурс — только запрошенный ресурс.
     class Package
     {
     public:
@@ -70,7 +71,8 @@ namespace upak
                 offset += res.size;
             }
             decodedSize_ = offset;
-            r.skip(std::size_t{header_.resourceCount} * 4);
+            for (auto &res : resources_)
+                res.blockOffset = r.read_le<std::uint32_t>();
             if (r.tell() != std::size_t{header_.tableOffset} + header_.tableLength)
                 throw std::runtime_error("OBPK: таблица размеров не совпадает с tableLength");
             if (header_.dataOffset > bytes_.size())
@@ -101,40 +103,25 @@ namespace upak
             return out;
         }
 
-        // распакованные данные ресурса; первый вызов распаковывает весь пакет
+        // Распакованные данные ресурса. Распаковывается при первом запросе и
+        // остаётся в кэше пакета. Объект не потокобезопасен: кэш меняется.
         [[nodiscard]] std::span<const unsigned char> data(const ResourceEntry &res) const
         {
-            decode();
-            return std::span<const unsigned char>{decoded_}.subspan(res.offset, res.size);
+            if (header_.blockLayout == PackageHeader::kBlockPerResource)
+                return decodeResource(res);
+            decodeAll();
+            return std::span<const unsigned char>{whole_}.subspan(res.offset, res.size);
         }
 
         [[nodiscard]] ResourceKind kind(const ResourceEntry &res) const { return detectKind(data(res)); }
 
-        [[nodiscard]] bool isDecoded() const noexcept { return decoded_.size() == decodedSize_ && decodedSize_ != 0; }
-
-        // Распаковать заранее. Повторный вызов ничего не делает.
-        // Объект не потокобезопасен: распаковка меняет внутренний кэш.
-        void decode() const
+        // сколько распакованных байт держит кэш пакета
+        [[nodiscard]] std::size_t cachedBytes() const noexcept
         {
-            if (isDecoded() || decodedSize_ == 0)
-                return;
-
-            std::vector<unsigned char> out(decodedSize_);
-            std::size_t written = 0;
-            FileReader r{bytes_};
-            r.seek(header_.dataOffset);
-            while (written < decodedSize_)
-            {
-                const auto expected = r.read_le<std::uint32_t>();
-                if (expected == 0 || expected > decodedSize_ - written)
-                    throw std::runtime_error("OBPK: неверный размер блока " + std::to_string(expected));
-
-                const auto in = r.peek(r.remaining());
-                const auto consumed = inflateBlock(in, std::span{out}.subspan(written, expected));
-                r.skip(consumed);
-                written += expected;
-            }
-            decoded_ = std::move(out);
+            std::size_t n = whole_.size();
+            for (const auto &[index, bytes] : single_)
+                n += bytes.size();
+            return n;
         }
 
     private:
@@ -144,8 +131,39 @@ namespace upak
             return PackageHeader{r};
         }
 
-        // распаковать один zlib-поток ровно в out; вернуть, сколько сжатых байт он занял
-        static std::size_t inflateBlock(std::span<const unsigned char> in, std::span<unsigned char> out)
+        // blockLayout 0: весь пакет одним блоком (death: 28 МБ → 46 МБ)
+        void decodeAll() const
+        {
+            if (!whole_.empty() || decodedSize_ == 0)
+                return;
+
+            std::vector<unsigned char> out(decodedSize_);
+            FileReader r{bytes_};
+            r.seek(header_.dataOffset);
+            if (r.read_le<std::uint32_t>() != decodedSize_)
+                throw std::runtime_error("OBPK: размер блока не равен сумме размеров ресурсов");
+            inflateBlock(r.peek(r.remaining()), out);
+            whole_ = std::move(out);
+        }
+
+        // blockLayout 1: только блок этого ресурса
+        std::span<const unsigned char> decodeResource(const ResourceEntry &res) const
+        {
+            if (const auto it = single_.find(res.index); it != single_.end())
+                return it->second;
+
+            FileReader r{bytes_};
+            r.seek(res.blockOffset);
+            if (r.read_le<std::uint32_t>() != res.size)
+                throw std::runtime_error("OBPK: у блока ресурса #" + std::to_string(res.index) +
+                                         " размер не совпадает с таблицей");
+            std::vector<unsigned char> out(res.size);
+            inflateBlock(r.peek(r.remaining()), out);
+            return single_.emplace(res.index, std::move(out)).first->second;
+        }
+
+        // распаковать один zlib-поток ровно в out (in может идти дальше конца потока)
+        static void inflateBlock(std::span<const unsigned char> in, std::span<unsigned char> out)
         {
             z_stream zs{};
             if (inflateInit(&zs) != Z_OK)
@@ -158,12 +176,10 @@ namespace upak
 
             const int rc = inflate(&zs, Z_FINISH);
             const auto produced = zs.total_out;
-            const auto consumed = zs.total_in;
             inflateEnd(&zs);
 
             if (rc != Z_STREAM_END || produced != out.size())
                 throw std::runtime_error("zlib: блок не распаковался (код " + std::to_string(rc) + ")");
-            return consumed;
         }
 
         std::span<const unsigned char> bytes_;
@@ -172,6 +188,7 @@ namespace upak
         std::vector<ResourceEntry> resources_;
         std::unordered_multimap<std::uint64_t, std::size_t> byHash_;
         std::size_t decodedSize_ = 0;
-        mutable std::vector<unsigned char> decoded_; // кэш распакованных данных
+        mutable std::vector<unsigned char> whole_;                                  // blockLayout 0
+        mutable std::unordered_map<std::size_t, std::vector<unsigned char>> single_; // blockLayout 1
     };
 } // namespace upak
