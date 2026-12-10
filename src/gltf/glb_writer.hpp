@@ -34,6 +34,7 @@ namespace gltf
         std::size_t positions = 0;
         std::size_t normals = 0;
         std::size_t texcoords = 0;
+        std::optional<std::size_t> tangents; // по 4 числа: направление и знак битангенты (±1)
         std::size_t indices = 0;
         std::optional<std::size_t> material;
     };
@@ -132,8 +133,11 @@ namespace gltf
             for (std::size_t i = 0; i < primitives.size(); ++i)
             {
                 const auto &p = primitives[i];
-                json += std::format(R"({}{{"attributes":{{"POSITION":{},"NORMAL":{},"TEXCOORD_0":{}}},"indices":{})",
-                                    i ? "," : "", p.positions, p.normals, p.texcoords, p.indices);
+                json += std::format(R"({}{{"attributes":{{"POSITION":{},"NORMAL":{},"TEXCOORD_0":{})", i ? "," : "",
+                                    p.positions, p.normals, p.texcoords);
+                if (p.tangents)
+                    json += std::format(R"(,"TANGENT":{})", *p.tangents);
+                json += std::format(R"(}},"indices":{})", p.indices);
                 if (p.material)
                     json += std::format(R"(,"material":{})", *p.material);
                 json += "}";

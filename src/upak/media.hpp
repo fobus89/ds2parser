@@ -139,6 +139,10 @@ namespace upak
             return out;
         }
 
+        // Закрыть все открытые пакеты и освободить распакованные данные (индекс архива остаётся).
+        // После этого все Package и FoundResource, полученные раньше, недействительны.
+        void releasePackages() noexcept { opened_.clear(); }
+
         [[nodiscard]] std::size_t indexSize() const noexcept { return index_.size(); }
         [[nodiscard]] std::size_t openedCount() const noexcept { return opened_.size(); }
 

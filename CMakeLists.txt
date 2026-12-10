@@ -10,11 +10,15 @@ add_executable(ds2parser src/main.cpp)
 
 target_include_directories(ds2parser PRIVATE 
     src/common src/manifest src/scripts_obsp src/catalog src/upak src/assets
-    src/mesh src/material src/texture src/gltf)
+    src/mesh src/material src/texture src/skeleton src/gltf src/report src/viewer)
 
 # zlib: распаковка пакетов .obp из media.upak
 find_package(ZLIB REQUIRED)
-target_link_libraries(ds2parser PRIVATE ZLIB::ZLIB)
+
+# GLFW, Dear ImGui, glad — для вьювера
+include(cmake/third_party.cmake)
+
+target_link_libraries(ds2parser PRIVATE ZLIB::ZLIB imgui glad)
 
 if(MSVC)
     # /utf-8: русские комментарии в исходниках

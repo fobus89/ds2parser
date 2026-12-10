@@ -5,6 +5,7 @@
 #include <exception>
 #include <filesystem>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -18,6 +19,8 @@
 #include "material.hpp"
 #include "media.hpp"
 #include "mesh.hpp"
+#include "mesh_visuals.hpp"
+#include "part_placement.hpp"
 #include "part_visual.hpp"
 #include "png_encoder.hpp"
 
@@ -58,21 +61,31 @@ namespace gltf
     //   треугольники: в игре обход по часовой стрелке, в glTF — против, меняем местами две вершины;
     //   текстуры: DXT → PNG (Blender не читает DDS внутри glTF).
     //
-    // Пока не делается: скелет и веса (модель стоит в позе привязки); части типа Static
-    // записаны в координатах своего узла скелета — без скелета они остаются как в файле.
+    // Модель выгружается в позе покоя скелета (assets::PartPlacement): статичные части стоят
+    // на своих узлах, части с костями пересчитаны через кости. Сам скелет и веса в файл не пишутся.
     class ModelExporter
     {
     public:
-        ModelExporter(const catalog::Catalog &cat, upak::Media &media) : query_{cat, media} {}
+        ModelExporter(const catalog::Catalog &cat, upak::Media &media) : cat_{cat}, query_{cat, media} {}
 
+        // модель по имени из каталога (точное совпадение — первым)
         ExportResult exportModel(std::string_view modelName, const std::filesystem::path &path,
+                                 const ExportOptions &options = {})
+        {
+            const auto found = cat_.search(modelName);
+            if (found.empty())
+                throw std::runtime_error("glTF: модель " + std::string(modelName) + " не найдена");
+            return exportModel(*found.front(), path, options);
+        }
+
+        ExportResult exportModel(const catalog::Entry &entry, const std::filesystem::path &path,
                                  const ExportOptions &options = {})
         {
             using assets::AssetKind;
             using assets::Select;
-            const auto model = query_.select(modelName,
+            const auto model = query_.select(entry,
                                              Select::Descriptions | Select::Meshes | Select::Materials | Select::Textures);
-            Run run{model, options, {}, {}, {}, {}};
+            Run run{model, options, assets::ModelSkeleton{model}, {}, {}, {}, {}};
             for (const auto &missing : model.missing)
                 run.result.warnings.push_back("не найдено: " + missing);
 
@@ -81,7 +94,7 @@ namespace gltf
                     addMesh(run, i);
 
             run.result.textures = run.glb.textureCount();
-            run.result.fileBytes = run.glb.write(path, model.model->name);
+            run.result.fileBytes = run.glb.write(path, entry.name);
             return std::move(run.result);
         }
 
@@ -96,33 +109,19 @@ namespace gltf
         {
             const assets::ModelAssets &model;
             ExportOptions options;
+            assets::ModelSkeleton skeleton;
             GlbWriter glb;
             ExportResult result;
             std::unordered_map<std::size_t, std::size_t> materials; // номер ресурса-материала → материал glTF
             std::unordered_map<std::size_t, Texture> textures;      // номер ресурса-текстуры → текстура glTF
         };
 
-        // части меша, названные в описании; описания нет — все части
-        static std::vector<assets::PartVisual> visualsOf(const Run &run, std::size_t meshIndex)
-        {
-            std::vector<assets::PartVisual> out;
-            const auto &meshName = run.model.assets[meshIndex].name;
-            for (const auto description : run.model.parents(meshIndex, assets::AssetKind::Description))
-            {
-                FileReader r{run.model.assets[description].resource.data()};
-                for (auto &visual : assets::readPartVisuals(obsp::bod::Document::parse(r)))
-                    if (visual.meshName == meshName)
-                        out.push_back(std::move(visual));
-            }
-            return out;
-        }
-
         void addMesh(Run &run, std::size_t meshIndex)
         {
             const auto &asset = run.model.assets[meshIndex];
             const mesh::Mesh parsed{asset.resource.data()};
 
-            auto visuals = visualsOf(run, meshIndex);
+            auto visuals = assets::meshVisuals(run.model, meshIndex);
             if (visuals.empty())
                 for (std::uint32_t i = 0; i < parsed.parts.size(); ++i)
                     visuals.push_back({"", asset.name, i, ""});
@@ -136,11 +135,12 @@ namespace gltf
                     run.result.warnings.push_back(label + ": в меше нет такой части");
                     continue;
                 }
-                addPart(run, meshIndex, parsed.parts[visual.meshId], label);
+                addPart(run, meshIndex, parsed.parts[visual.meshId], label, visual.refNode);
             }
         }
 
-        void addPart(Run &run, std::size_t meshIndex, const mesh::Part &part, const std::string &label)
+        void addPart(Run &run, std::size_t meshIndex, const mesh::Part &part, const std::string &label,
+                     const std::string &refNode)
         {
             if (part.vertexCount == 0 || part.indexCount == 0)
                 return;
@@ -150,20 +150,39 @@ namespace gltf
                 return;
             }
 
-            std::vector<float> positions, normals, texcoords;
+            const auto descriptions = run.model.parents(meshIndex, assets::AssetKind::Description);
+            const assets::PartPlacement placement{part, run.skeleton, descriptions.empty() ? meshIndex : descriptions.front(),
+                                                  refNode};
+            if (!placement.problem().empty())
+                run.result.warnings.push_back(label + ": " + placement.problem());
+
+            // Касательные берутся из меша как есть: проверено, что у них тот же уговор, что в glTF
+            // (касательная идёт вдоль u, а cross(нормаль, касательная) × знак — вверх по картинке).
+            std::vector<float> positions, normals, texcoords, tangents;
             positions.reserve(std::size_t{part.vertexCount} * 3);
             normals.reserve(std::size_t{part.vertexCount} * 3);
             texcoords.reserve(std::size_t{part.vertexCount} * 2);
+            tangents.reserve(std::size_t{part.vertexCount} * 4);
+            bool tangentsValid = true;
             for (std::size_t i = 0; i < part.vertexCount; ++i)
             {
                 const auto v = part.vertex(i);
-                positions.insert(positions.end(), {-v.position[0], v.position[2], v.position[1]});
-                normals.insert(normals.end(), {-v.normal[0], v.normal[2], v.normal[1]});
+                math3d::Vec3 p{}, n{}, t{};
+                placement.apply(v, p, n, t);
+                n = math3d::normalize(n);
+                t = math3d::normalize(t);
+                positions.insert(positions.end(), {-p.x, p.z, p.y});
+                normals.insert(normals.end(), {-n.x, n.z, n.y});
                 texcoords.insert(texcoords.end(), {v.uv0[0], 1.0f + v.uv0[1]});
+                tangents.insert(tangents.end(), {-t.x, t.z, t.y, v.tangent[3]});
+                tangentsValid = tangentsValid && (v.tangent[3] == 1.0f || v.tangent[3] == -1.0f) &&
+                                math3d::length(t) > 0.5f && math3d::length(n) > 0.5f;
             }
             const auto positionAccessor = run.glb.addFloats(positions, 3, true);
             const auto normalAccessor = run.glb.addFloats(normals, 3);
             const auto texcoordAccessor = run.glb.addFloats(texcoords, 2);
+            // касательные пишутся, только если они есть у всех вершин части
+            const auto tangentAccessor = tangentsValid ? std::optional{run.glb.addFloats(tangents, 4)} : std::nullopt;
 
             std::vector<Primitive> primitives;
             for (const auto &range : part.materials)
@@ -182,8 +201,8 @@ namespace gltf
                     indices[i + 1] = part.index(range.indexStart + i + 2); // меняем обход
                     indices[i + 2] = part.index(range.indexStart + i + 1);
                 }
-                primitives.push_back({positionAccessor, normalAccessor, texcoordAccessor, run.glb.addIndices(indices),
-                                      material(run, meshIndex, range.name, label)});
+                primitives.push_back({positionAccessor, normalAccessor, texcoordAccessor, tangentAccessor,
+                                      run.glb.addIndices(indices), material(run, meshIndex, range.name, label)});
                 run.result.triangles += range.indexCount / 3;
             }
             if (primitives.empty())
@@ -192,15 +211,6 @@ namespace gltf
             run.glb.addNode(label, run.glb.addMesh(label, primitives));
             ++run.result.parts;
             run.result.vertices += part.vertexCount;
-        }
-
-        // ресурс-материал меша по имени; nullopt — не найден
-        static std::optional<std::size_t> materialAsset(const Run &run, std::size_t meshIndex, const std::string &name)
-        {
-            for (const auto index : run.model.children(meshIndex, assets::AssetKind::Material))
-                if (run.model.assets[index].name == name)
-                    return index;
-            return std::nullopt;
         }
 
         static material::Material parseMaterial(const Run &run, std::size_t index)
@@ -216,7 +226,7 @@ namespace gltf
                 return false;
             for (const auto &range : part.materials)
             {
-                const auto index = materialAsset(run, meshIndex, range.name);
+                const auto index = run.model.child(meshIndex, assets::AssetKind::Material, range.name);
                 if (!index || !parseMaterial(run, *index).shader.starts_with("vfx_"))
                     return false;
             }
@@ -227,7 +237,7 @@ namespace gltf
         std::optional<std::size_t> material(Run &run, std::size_t meshIndex, const std::string &name,
                                             const std::string &label)
         {
-            const auto found = materialAsset(run, meshIndex, name);
+            const auto found = run.model.child(meshIndex, assets::AssetKind::Material, name);
             if (!found)
             {
                 run.result.warnings.push_back(label + ": материал " + name + " не найден");
@@ -260,29 +270,28 @@ namespace gltf
         // текстура glTF для текстуры материала; без номера — не найдена или формат не поддержан
         Texture texture(Run &run, std::size_t materialIndex, const std::string &name)
         {
-            for (const auto index : run.model.children(materialIndex, assets::AssetKind::Texture))
-            {
-                if (run.model.assets[index].name != name)
-                    continue;
-                if (const auto it = run.textures.find(index); it != run.textures.end())
-                    return it->second;
+            const auto found = run.model.child(materialIndex, assets::AssetKind::Texture, name);
+            if (!found)
+                return {};
+            const auto index = *found;
+            if (const auto it = run.textures.find(index); it != run.textures.end())
+                return it->second;
 
-                Texture result;
-                try
-                {
-                    const auto image = texture::decodeDds(run.model.assets[index].resource.data());
-                    result.hasAlpha = image.hasAlpha;
-                    result.index = run.glb.addTexture(name, texture::encodePng(image));
-                }
-                catch (const std::exception &ex)
-                {
-                    run.result.warnings.push_back("текстура " + name + ": " + ex.what());
-                }
-                return run.textures.emplace(index, result).first->second;
+            Texture result;
+            try
+            {
+                const auto image = texture::decodeDds(run.model.assets[index].resource.data());
+                result.hasAlpha = image.hasAlpha;
+                result.index = run.glb.addTexture(name, texture::encodePng(image));
             }
-            return {};
+            catch (const std::exception &ex)
+            {
+                run.result.warnings.push_back("текстура " + name + ": " + ex.what());
+            }
+            return run.textures.emplace(index, result).first->second;
         }
 
+        const catalog::Catalog &cat_;
         assets::AssetQuery query_;
     };
 } // namespace gltf

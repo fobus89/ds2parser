@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "asset.hpp"
@@ -45,6 +47,15 @@ namespace assets
                 if (link.from == parent && assets[link.to].kind == k)
                     out.push_back(link.to);
             return out;
+        }
+
+        // ресурс вида k с именем name, на который есть связь от parent; nullopt — нет такого
+        [[nodiscard]] std::optional<std::size_t> child(std::size_t parent, AssetKind k, std::string_view name) const
+        {
+            for (const auto &link : links)
+                if (link.from == parent && assets[link.to].kind == k && assets[link.to].name == name)
+                    return link.to;
+            return std::nullopt;
         }
 
         // номера ресурсов вида k, от которых есть связь к ресурсу child
