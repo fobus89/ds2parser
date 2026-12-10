@@ -1,5 +1,6 @@
 #include "app.hpp"
 #include "catalog.hpp"
+#include "catalog_check.hpp"
 #include "console_report.hpp"
 #include "data_paths.hpp"
 
@@ -23,6 +24,7 @@ namespace
 // ds2parser Despair          вьювер, сразу открыта названная модель
 // ds2parser --report         отчёт в консоль: файлы, каталог, запросы
 // ds2parser --export Death   модель в файл .glb в папке exportDir
+// ds2parser --check          прогон всего каталога; код возврата 1, если что-то не разобралось
 int main(int argc, char **argv)
 try
 {
@@ -31,6 +33,8 @@ try
 
     if (first == "--report")
         report::printAll(kPaths, second);
+    else if (first == "--check")
+        return report::checkCatalog(kPaths) == 0 ? 0 : 1;
     else if (first == "--export")
         report::exportModel(catalog::Catalog{kPaths.scripts, kPaths.manifest}, kPaths, second);
     else
