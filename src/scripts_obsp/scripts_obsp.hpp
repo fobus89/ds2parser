@@ -1,102 +1,138 @@
-enum class RecordKind : std::uint8_t
-{
-    ClassDeclaration = 0,
-    MixedObjects = 1, // Например, VisualList и ItemGeneratorTable
-    CharacterMoveStateList = 2,
-    SoundList = 3,
-    AnimationList = 4,
-    CharacterConditionalList = 5,
-    InputWindowList = 6,
-    HitInfoList = 7,
-    ObjectDescription = 8, // Например, DeathDesc, WeaponDesc, ItemDesc
-    ModuleSystem = 9,
-    TerrainMaterialDesc = 14,
-    FloatTable = 15,
-};
-static_assert(sizeof(RecordKind) == 1);
+#pragma once
 
-struct ObspHeader
-{
-    const char magic[5];
-    const std::uint32_t version;
-    const std::uint32_t unknown;
-    const std::uint32_t recordCount;
-    const std::uint32_t tableOffset;
-    const std::uint32_t symbolCount;
-    const std::uint32_t maxNameLength;
+#include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
-    explicit ObspHeader(const char (&header)[29])
-        : magic{header[0], header[1], header[2], header[3], header[4]},
-          version(readField<5>(header)),
-          unknown(readField<9>(header)),
-          recordCount(readField<13>(header)),
-          tableOffset(readField<17>(header)),
-          symbolCount(readField<21>(header)),
-          maxNameLength(readField<25>(header))
+#include "file_reader.hpp"
+#include "mapped_file.hpp"
+
+#include "bod_document.hpp"
+#include "bod_value.hpp"
+#include "class_declaration.hpp"
+#include "header.hpp"
+#include "name_entry.hpp"
+#include "record_entry.hpp"
+#include "record_kind.hpp"
+#include "scripts_file.hpp"
+
+namespace obsp
+{
+// Файл scripts.obsp целиком: открывает, разбирает и даёт доступ к данным.
+//
+//   const obsp::ScriptsObsp scripts{"path/to/scripts.obsp"};
+//   for (const auto &record : scripts.records())
+//       auto bytes = scripts.data(record);
+//
+// Сам держит файл открытым (MappedFile), поэтому всё, что он отдаёт
+// (span, FileReader), живёт столько же, сколько объект ScriptsObsp.
+class ScriptsObsp
+{
+public:
+    explicit ScriptsObsp(const std::filesystem::path &path)
+        : file_{path}, parsed_{parse(file_)}
     {
+        byKey_.reserve(parsed_.records.size());
+        for (std::size_t i = 0; i < parsed_.records.size(); ++i)
+        {
+            const auto &rec = parsed_.records[i];
+            if (!byKey_.emplace(key(rec.packageId, rec.resourceHash), i).second)
+                throw std::runtime_error("OBSP: две записи с одним (packageId, resourceHash): " + rec.fullName);
+        }
     }
+
+    // --- разобранные части ----------------------------------------------
+
+    [[nodiscard]] const Header &header() const noexcept { return parsed_.header; }
+    [[nodiscard]] const std::vector<NameEntry> &names() const noexcept { return parsed_.names; }
+    [[nodiscard]] const std::vector<RecordEntry> &records() const noexcept { return parsed_.records; }
+
+    // запись по ссылке из BOD (packageId + resourceHash), или nullptr
+    [[nodiscard]] const RecordEntry *findRecord(const bod::NativeRef &ref) const
+    {
+        const auto it = byKey_.find(key(ref.packageId, ref.resourceHash));
+        return it == byKey_.end() ? nullptr : &parsed_.records[it->second];
+    }
+
+    // запись по полному имени ("пакет/имя"), или nullptr
+    [[nodiscard]] const RecordEntry *findRecord(std::string_view fullName) const
+    {
+        const auto it = std::ranges::find(parsed_.records, fullName, &RecordEntry::fullName);
+        return it == parsed_.records.end() ? nullptr : &*it;
+    }
+
+    // --- 4. данные записи -----------------------------------------------
+
+    // сырые байты блока данных записи (без копирования)
+    [[nodiscard]] std::span<const unsigned char> data(const RecordEntry &record) const
+    {
+        FileReader r{file_};
+        r.seek(record.offset);
+        return r.next(record.size); // бросит исключение, если блок выходит за файл
+    }
+
+    // ридер только по байтам этой записи
+    [[nodiscard]] FileReader reader(const RecordEntry &record) const
+    {
+        return FileReader{data(record)};
+    }
+
+    [[nodiscard]] ClassDeclaration classDeclaration(const RecordEntry &record) const
+    {
+        if (record.kind != RecordKind::ClassDeclaration)
+            throw std::invalid_argument("OBSP: запись " + record.fullName + " не ClassDeclaration");
+        FileReader r = reader(record);
+        ClassDeclaration cls{r};
+        if (cls.fullHash != record.fullHash || cls.packageId != record.packageId ||
+            cls.resourceHash != record.resourceHash)
+            throw std::runtime_error("OBSP: класс " + record.fullName + " не совпадает со своей записью в оглавлении");
+        return cls;
+    }
+
+    // разобранный BOD-объект записи (всё, кроме ClassDeclaration)
+    [[nodiscard]] bod::Document bod(const RecordEntry &record) const
+    {
+        if (record.kind == RecordKind::ClassDeclaration)
+            throw std::invalid_argument("OBSP: запись " + record.fullName + " — ClassDeclaration, а не BOD");
+        FileReader r = reader(record);
+        return bod::Document::parse(r);
+    }
+
+    [[nodiscard]] std::size_t fileSize() const noexcept { return file_.size(); }
 
 private:
-    template <std::size_t Offset>
-    static std::uint32_t readField(const char (&header)[29])
+    static ScriptsFile parse(const MappedFile &file)
     {
-        static_assert(Offset + 4 <= 29);
-        return readU32LE<Offset>(
-            reinterpret_cast<const unsigned char *>(header));
+        FileReader r{file};
+        return ScriptsFile{r};
     }
-};
 
-struct NameEntry
-{
-    std::uint64_t hash;
-    std::string name;
-
-    NameEntry(std::istream &file, std::uint32_t maxNameLength)
+    struct Key
     {
-        unsigned char prefix[12]; // 8 байт хеша + 4 байта длины
-        if (!file.read(reinterpret_cast<char *>(prefix), sizeof(prefix)))
-            throw std::runtime_error("Cannot read name entry");
+        std::uint32_t packageId = 0;
+        std::uint64_t resourceHash = 0;
+        friend bool operator==(const Key &, const Key &) = default;
+    };
 
-        hash = std::uint64_t{readU32LE<0>(prefix)} | (std::uint64_t{readU32LE<4>(prefix)} << 32);
-
-        const auto len = readU32LE<8>(prefix);
-        if (len > maxNameLength)
-            throw std::runtime_error("Invalid name length");
-
-        name.resize(len);
-        if (!file.read(name.data(), len))
-            throw std::runtime_error("Cannot read name text");
-    }
-};
-
-struct RecordEntry
-{
-    std::uint64_t fullHash;               // +0..7    Хеш полного имени, 8 байт
-    std::uint64_t resourceHash;           // +8..15   Хеш ресурса, 8 байт
-    std::uint32_t offset;                 // +16..19  Смещение блока от начала файла, 4 байта
-    std::uint32_t size;                   // +20..23  Размер блока, 4 байта
-    std::uint16_t packageId;              // +24..25  ID пакета, 2 байта
-    RecordKind kind;                      // +26      Тип записи, 1 байт
-    std::uint64_t nameHash;               // +27..34  Хеш короткого имени, 8 байт
-    std::array<std::uint8_t, 16> rawTail; // +35..50  Неизвестные данные, 16 байт
-    std::string fullName;                 // Текст по fullHash
-    std::string shortName;                // Текст по nameHash
-
-    explicit RecordEntry(std::istream &file)
+    struct KeyHash
     {
-        unsigned char data[51];
-        if (!file.read(reinterpret_cast<char *>(data), sizeof(data)))
+        std::size_t operator()(const Key &k) const noexcept
         {
-            throw std::runtime_error("Cannot read 51-byte OBSP record");
+            return std::hash<std::uint64_t>{}(k.resourceHash ^ (std::uint64_t{k.packageId} << 48));
         }
+    };
 
-        fullHash = readU64LE<0>(data);
-        resourceHash = readU64LE<8>(data);
-        offset = readU32LE<16>(data);
-        size = readU32LE<20>(data);
-        packageId = readULE<std::uint16_t, 24>(data);
-        kind = static_cast<RecordKind>(data[26]);
-        nameHash = readU64LE<27>(data);
-        std::memcpy(rawTail.data(), data + 35, rawTail.size());
-    }
+    static Key key(std::uint32_t packageId, std::uint64_t resourceHash) noexcept { return {packageId, resourceHash}; }
+
+    MappedFile file_;     // объявлен первым: должен жить дольше всего остального
+    ScriptsFile parsed_;
+    std::unordered_map<Key, std::size_t, KeyHash> byKey_; // (packageId, resourceHash) -> индекс записи
 };
+} // namespace obsp

@@ -9,3 +9,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 add_executable(ds2parser src/main.cpp)
 
 target_include_directories(ds2parser PRIVATE src/common)
+
+if(MSVC)
+    # /utf-8: русские комментарии в исходниках
+    target_compile_options(ds2parser PRIVATE /utf-8 /W4)
+else()
+    target_compile_options(ds2parser PRIVATE -Wall -Wextra)
+endif()

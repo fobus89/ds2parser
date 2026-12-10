@@ -130,6 +130,21 @@ inline T readF(const unsigned char *data) noexcept
     return std::bit_cast<T>(readU<U, is_big, Offset>(data));
 }
 
+// ===== Общее чтение по типу =====
+template <class T>
+concept Scalar = UnsignedInt<T> || SignedInt<T> || FloatType<T>;
+
+template <Scalar T, bool is_big, std::size_t Offset = 0>
+inline T readAny(const unsigned char *data) noexcept
+{
+    if constexpr (UnsignedInt<T>)
+        return readU<T, is_big, Offset>(data);
+    else if constexpr (SignedInt<T>)
+        return readI<T, is_big, Offset>(data);
+    else
+        return readF<T, is_big, Offset>(data);
+}
+
 // ===== Little-endian =====
 // Беззнаковые
 template <std::size_t N = 0>
