@@ -1,7 +1,10 @@
 #pragma once
 
+#include <stdexcept>
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <print>
@@ -10,16 +13,22 @@
 #include <unordered_set>
 #include <vector>
 
+#include "room_ground.hpp"
+#include "room_links.hpp"
+#include "room_objects.hpp"
+#include "worlds.hpp"
 #include "asset_query.hpp"
 #include "catalog.hpp"
 #include "data_paths.hpp"
 #include "media.hpp"
 #include "model_exporter.hpp"
+#include "tile.hpp"
 
 // Отчёты в консоль: что прочитано из файлов игры и сколько времени это заняло.
 // Разметка форматов — в комментариях над структурами (src/scripts_obsp, src/manifest, src/upak, src/mesh).
 namespace report
 {
+    constexpr int kTileReach = 16; // плитки земли ищутся от −16 до 16 по X и Y: у первой зоны они от −3 до 2
     inline void printSummary(const obsp::ScriptsObsp &scripts)
     {
         const auto &h = scripts.header();
@@ -90,7 +99,7 @@ namespace report
     inline void printQuery(const catalog::Catalog &cat, const DataPaths &paths, std::string_view name, assets::Select what,
                     std::string_view label)
     {
-        upak::Media media{paths.media, cat.manifest()};
+        upak::Media media{paths.gameData, cat.manifest()};
         assets::AssetQuery query{cat, media};
 
         const auto t0 = std::chrono::steady_clock::now();
@@ -113,7 +122,7 @@ namespace report
     // Все ресурсы модели построчно (без анимаций — их сотни)
     inline void printModelAssets(const catalog::Catalog &cat, const DataPaths &paths, std::string_view name)
     {
-        upak::Media media{paths.media, cat.manifest()};
+        upak::Media media{paths.gameData, cat.manifest()};
         assets::AssetQuery query{cat, media};
         const auto result = query.select(name, assets::Select::All);
         std::println("Ресурсы модели {}:", name);
@@ -125,24 +134,73 @@ namespace report
         std::println("  анимаций: {}{}", anims.size(), anims.empty() ? "" : ", например " + anims.front()->name);
     }
 
-    // Модель → файл .glb в paths.exportDir; открывается в Blender (File → Import → glTF 2.0)
-    inline void exportModel(const catalog::Catalog &cat, const DataPaths &paths, std::string_view name)
+    // Модель, комната или локация → файл .glb в paths.exportDir; открывается в Blender (File → Import → glTF 2.0).
+    // withNeighbours — комнату выгрузить вместе с соседними (по worlds.bin) в файл "<имя>_region.glb".
+    inline void exportModel(const catalog::Catalog &cat, const DataPaths &paths, std::string_view name,
+                            bool withNeighbours = false)
     {
-        upak::Media media{paths.media, cat.manifest()};
-        gltf::ModelExporter exporter{cat, media};
+        upak::Media media{paths.gameData, cat.manifest()};
+        const world::Worlds worlds{paths.worlds()};
+        world::RoomObjects objects{worlds}; // что расставлено в комнатах: лестницы, двери, предметы
+        const world::RoomGround ground{worlds}; // какие плитки земли лежат под комнатами
+        gltf::ModelExporter exporter{cat, media, &objects, &ground};
         std::filesystem::create_directories(paths.exportDir);
-        const auto path = paths.exportDir / (std::string(name) + ".glb");
+
+        const auto found = cat.search(name);
+        if (found.empty())
+            throw std::runtime_error("в каталоге нет записи " + std::string(name));
+        const auto &entry = *found.front();
+        auto neighbours = cat.rooms(entry); // у локации это все её комнаты
+        if (withNeighbours && entry.kind == catalog::Entry::Kind::Room)
+        {
+            const world::RoomLinks links{worlds};
+            for (const auto &room : links.neighbours(entry.name))
+                for (const auto *other : cat.search(room))
+                    if (other->kind == catalog::Entry::Kind::Room && other->name == room)
+                        neighbours.push_back(other);
+        }
+        const bool isArea = entry.kind == catalog::Entry::Kind::Area;
+        const auto path = paths.exportDir / (entry.name + (neighbours.empty() || isArea ? "" : "_region") + ".glb");
 
         const auto t0 = std::chrono::steady_clock::now();
-        const auto result = exporter.exportModel(name, path);
+        const auto result = exporter.exportModel(entry, path, {}, neighbours);
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
-        std::println("Экспорт {} → {}", name, path.string());
-        std::println("  частей {}, вершин {}, треугольников {}, текстур {}, файл {:.1f} МБ, {:.0f} мс", result.parts,
+        std::println("Экспорт {}{} → {}", entry.name,
+                     neighbours.empty() ? std::string{}
+                     : isArea           ? std::format(": {} комнат", neighbours.size())
+                                        : std::format(" и {} соседних комнат", neighbours.size()), path.string());
+        std::println("  частей {} (мешей {}), вершин {}, треугольников {}, текстур {}, файл {:.1f} МБ, {:.0f} мс",
+                     result.parts, result.meshes,
                      result.vertices, result.triangles, result.textures,
                      static_cast<double>(result.fileBytes) / (1024.0 * 1024.0), ms);
         for (const auto &part : result.skipped)
             std::println("  пропущено: {}", part);
+        for (const auto &warning : result.warnings)
+            std::println("  ! {}", warning);
+    }
+
+    // Земля мира целиком одним файлом для плавного смешивания (gltf::ModelExporter::exportGround):
+    // все плитки, какие есть в игре. world — "world" (первая зона), "z2_world"…; файл — <exportDir>/<name>.glb.
+    inline void exportGround(const catalog::Catalog &cat, const DataPaths &paths, std::string_view world, std::string_view name)
+    {
+        upak::Media media{paths.gameData, cat.manifest()};
+        gltf::ModelExporter exporter{cat, media};
+        std::filesystem::create_directories(paths.exportDir);
+        std::vector<std::array<std::int32_t, 2>> tiles;
+        for (int x = -kTileReach; x <= kTileReach; ++x)
+            for (int y = -kTileReach; y <= kTileReach; ++y)
+                if (const auto *pkg = cat.manifest().findPackage(terrain::Tile{x, y}.package(world)); pkg && pkg->inArchive())
+                    tiles.push_back({x, y});
+        const auto path = paths.exportDir / (std::string(name) + ".glb");
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto result = exporter.exportGround(world, tiles, path, name);
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+        std::println("Земля {}: {} плиток → {}", world, tiles.size(), path.string());
+        std::println("  кусков {}, вершин {}, треугольников {}, текстур {}, файл {:.1f} МБ, {:.0f} мс", result.parts,
+                     result.vertices, result.triangles, result.textures, static_cast<double>(result.fileBytes) / (1024.0 * 1024.0), ms);
         for (const auto &warning : result.warnings)
             std::println("  ! {}", warning);
     }
@@ -171,7 +229,7 @@ namespace report
     // всё подряд: сводка по файлам, каталог, ресурсы и запросы на примере одной модели
     inline void printAll(const DataPaths &paths, std::string_view model)
     {
-        const catalog::Catalog cat{paths.scripts, paths.manifest};
+        const catalog::Catalog cat{paths.scripts(), paths.manifest()};
         printSummary(cat.scripts());
         printManifestSummary(cat.manifest());
         printPackageLinks(cat.scripts(), cat.manifest());

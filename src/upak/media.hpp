@@ -33,31 +33,47 @@ namespace upak
         [[nodiscard]] std::span<const unsigned char> data() const { return opened->data(*entry); }
     };
 
-    // media.upak вместе с manifest.bin: открывает пакеты и ищет в них ресурсы.
+    // Все архивы игры вместе с manifest.bin: открывает пакеты и ищет в них ресурсы.
     //
-    //   upak::Media media{"media.upak", manifest};
+    //   upak::Media media{"game_data", manifest};
     //   for (const auto &r : media.resolve("armor/base_bodya", *entry.package))
     //       std::println("{} {} байт", upak::kindName(r.kind), r.entry->size);
+    //
+    // Какие архивы есть и как называются их файлы, говорит manifest.bin: архив "media" лежит
+    // в файле media.upak, архив "maps" — в maps.upak. Media открывает те из них, что нашлись
+    // в папке; остальные перечислены в missingArchives(), а их пакеты считаются недоступными.
+    // В каком архиве и по какому смещению лежит пакет, тоже записано в manifest.bin.
     //
     // Открытые пакеты кэшируются: повторное открытие и распаковка не повторяются.
     // Media хранит ссылку на manifest — он должен жить дольше.
     class Media
     {
     public:
-        static constexpr std::uint8_t kMediaArchiveId = 0; // archives()[0] == "media"
-
-        Media(const std::filesystem::path &upakPath, const manifest::Manifest &manifest,
-              std::uint8_t archiveId = kMediaArchiveId)
-            : archive_{upakPath}, manifest_{manifest}, archiveId_{archiveId}
+        Media(const std::filesystem::path &directory, const manifest::Manifest &manifest) : manifest_{manifest}
         {
+            for (const auto &archive : manifest_.archives())
+            {
+                const auto path = directory / archive.fileName();
+                std::error_code ignored;
+                if (std::filesystem::is_regular_file(path, ignored))
+                    archives_.push_back(std::make_unique<Archive>(path));
+                else
+                {
+                    archives_.push_back(nullptr);
+                    missing_.push_back(archive.fileName());
+                }
+            }
         }
 
         [[nodiscard]] const manifest::Manifest &manifest() const noexcept { return manifest_; }
 
-        // лежит ли пакет в этом архиве
+        // файлы архивов из manifest.bin, которых нет в папке
+        [[nodiscard]] const std::vector<std::string> &missingArchives() const noexcept { return missing_; }
+
+        // можно ли открыть пакет: он записан в архив, и файл этого архива есть
         [[nodiscard]] bool holds(const manifest::PackageEntry &pkg) const noexcept
         {
-            return pkg.inArchive() && pkg.archiveId == archiveId_;
+            return pkg.inArchive() && pkg.archiveId < archives_.size() && archives_[pkg.archiveId] != nullptr;
         }
 
         // открыть пакет (один раз; дальше — из кэша)
@@ -65,13 +81,16 @@ namespace upak
         {
             if (!pkg.inArchive())
                 throw std::runtime_error("upak: пакет " + pkg.name + " не лежит ни в одном архиве");
-            if (pkg.archiveId != archiveId_)
-                throw std::runtime_error("upak: пакет " + pkg.name + " лежит в другом архиве (" +
+            if (!holds(pkg))
+                throw std::runtime_error("upak: для пакета " + pkg.name + " нет файла архива (номер " +
                                          std::to_string(pkg.archiveId) + ")");
 
             auto it = opened_.find(pkg.packageId);
             if (it == opened_.end())
-                it = opened_.emplace(pkg.packageId, std::make_unique<Package>(archive_.package(pkg.archiveOffset))).first;
+                it = opened_
+                         .emplace(pkg.packageId,
+                                  std::make_unique<Package>(archives_[pkg.archiveId]->package(pkg.archiveOffset)))
+                         .first;
             return *it->second;
         }
 
@@ -123,7 +142,7 @@ namespace upak
             return out;
         }
 
-        // Все пакеты архива, в которых есть ресурс с таким именем, — по индексу всего архива.
+        // Все пакеты всех архивов, в которых есть ресурс с таким именем, — по общему индексу.
         // Индекс (хеш имени → пакет) строится один раз при первом вызове: у каждого пакета
         // читаются только заголовок и список хешей, сами пакеты не открываются и не распаковываются.
         [[nodiscard]] std::vector<const manifest::PackageEntry *> packagesWith(std::string_view resourceName)
@@ -168,7 +187,7 @@ namespace upak
             {
                 if (!holds(pkg))
                     continue;
-                FileReader r{archive_.bytesFrom(pkg.archiveOffset)};
+                FileReader r{archives_[pkg.archiveId]->bytesFrom(pkg.archiveOffset)};
                 const PackageHeader header{r};
                 r.skip(std::size_t{header.referenceCount} * 8);
                 for (std::uint32_t i = 0; i < header.resourceCount; ++i)
@@ -180,9 +199,9 @@ namespace upak
             });
         }
 
-        Archive archive_;
+        std::vector<std::unique_ptr<Archive>> archives_; // по номеру архива из manifest.bin; nullptr — файла нет
+        std::vector<std::string> missing_;
         const manifest::Manifest &manifest_;
-        std::uint8_t archiveId_ = kMediaArchiveId;
         std::unordered_map<std::uint16_t, std::unique_ptr<Package>> opened_;
         std::vector<IndexEntry> index_; // отсортирован по хешу; пуст, пока не понадобился
     };

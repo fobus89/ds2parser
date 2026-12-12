@@ -11,10 +11,11 @@
 #include "dds_header.hpp"
 #include "file_reader.hpp"
 #include "gl.hpp"
+#include "image.hpp"
 
 namespace viewer
 {
-    // Текстура на видеокарте, созданная из ресурса DDS.
+    // Текстура на видеокарте, созданная из ресурса DDS (или из готовой картинки RGBA).
     //
     // Если драйвер понимает S3TC (compressed = true), блоки DXT уходят на видеокарту как есть,
     // вместе со всеми уменьшенными копиями из файла: ничего не распаковывается и не пересчитывается.
@@ -46,6 +47,21 @@ namespace viewer
                 glDeleteTextures(1, &id_);
                 throw;
             }
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        }
+
+        // из готовой картинки RGBA (улучшенная текстура); уменьшенные копии строит драйвер
+        explicit GpuTexture(const texture::Image &image) : width_{image.width}, height_{image.height}, format_{"RGBA"}
+        {
+            glGenTextures(1, &id_);
+            glBindTexture(GL_TEXTURE_2D, id_);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(image.width), static_cast<GLsizei>(image.height),
+                         0, GL_RGBA, GL_UNSIGNED_BYTE, image.rgba.data());
+            glGenerateMipmap(GL_TEXTURE_2D);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);

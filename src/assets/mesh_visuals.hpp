@@ -14,6 +14,7 @@ namespace assets
 {
     // Какие части меша рисовать: строки Visuals из описаний, от которых к мешу есть связь.
     // Пустой список — описания у меша нет (тогда рисуются все его части).
+    // У каждой строки записано, из какого описания она взята (PartVisual::description).
     // Запрос должен включать описания (Select::Descriptions), иначе связей не будет.
     [[nodiscard]] inline std::vector<PartVisual> meshVisuals(const ModelAssets &model, std::size_t meshIndex)
     {
@@ -23,8 +24,11 @@ namespace assets
         {
             FileReader r{model.assets[description].resource.data()};
             for (auto &visual : readPartVisuals(obsp::bod::Document::parse(r)))
-                if (visual.meshName == meshName)
+                if (ModelAssets::sameName(visual.meshName, meshName)) // регистр в описаниях гуляет
+                {
+                    visual.description = description;
                     out.push_back(std::move(visual));
+                }
         }
         return out;
     }

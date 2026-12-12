@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -18,6 +19,7 @@ namespace material
     //   ShaderName = "d2_character_emis"
     //   Parameters = карта "имя параметра" → объект:
     //     DiffuseMap1    TextureParameter  Value = "Base_Body_Diff"   цвет; альфа — вырез (волосы, рваная ткань)
+    //                                      PackageID = 10504          номер пакета (manifest.bin), где искать текстуру
     //     NormalMap1     TextureParameter  Value = "Base_Body_Norm"
     //     SpecularMap1   TextureParameter  Value = "Base_Body_Spec"
     //     EmissiveMap1   TextureParameter  Value = "Base_Body_Emis"   свечение
@@ -29,6 +31,8 @@ namespace material
         std::string name;
         std::string shader;
         std::vector<std::pair<std::string, std::string>> textures;         // параметр → имя текстуры
+        std::vector<std::uint16_t> texturePackages; // по числу на строку textures: PackageID — пакет, с которого
+                                                    // начинать поиск текстуры (0 — не указан)
         std::vector<std::pair<std::string, std::array<float, 4>>> vectors; // параметр → 4 числа
         std::vector<std::pair<std::string, float>> floats;                 // параметр → число
 
@@ -56,7 +60,11 @@ namespace material
                     continue;
 
                 if (p->className.name == "TextureParameter" && value->isText())
+                {
                     textures.emplace_back(paramName->text, value->text);
+                    const auto *package = p->find("PackageID");
+                    texturePackages.push_back(package ? static_cast<std::uint16_t>(package->integer) : 0);
+                }
                 else if (p->className.name == "Vector4Parameter" && value->items.size() == 4)
                 {
                     std::array<float, 4> v{};
@@ -81,6 +89,14 @@ namespace material
         [[nodiscard]] const std::array<float, 4> *vector(std::string_view parameter) const noexcept
         {
             for (const auto &[key, value] : vectors)
+                if (key == parameter)
+                    return &value;
+            return nullptr;
+        }
+
+        [[nodiscard]] const float *number(std::string_view parameter) const noexcept
+        {
+            for (const auto &[key, value] : floats)
                 if (key == parameter)
                     return &value;
             return nullptr;

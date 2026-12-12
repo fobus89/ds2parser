@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include "gl.hpp"
@@ -41,18 +43,26 @@ namespace viewer
 
         void use() const noexcept { glUseProgram(id_); }
 
-        void set(const char *name, const Mat4 &value) const noexcept
+        void set(std::string_view name, const Mat4 &value) const
         {
-            glUniformMatrix4fv(glGetUniformLocation(id_, name), 1, GL_FALSE, value.data());
+            glUniformMatrix4fv(location(name), 1, GL_FALSE, value.data());
         }
-        void set(const char *name, Vec3 value) const noexcept
-        {
-            glUniform3f(glGetUniformLocation(id_, name), value.x, value.y, value.z);
-        }
-        void set(const char *name, float value) const noexcept { glUniform1f(glGetUniformLocation(id_, name), value); }
-        void set(const char *name, int value) const noexcept { glUniform1i(glGetUniformLocation(id_, name), value); }
+        void set(std::string_view name, Vec3 value) const { glUniform3f(location(name), value.x, value.y, value.z); }
+        void set(std::string_view name, float value) const { glUniform1f(location(name), value); }
+        void set(std::string_view name, int value) const { glUniform1i(location(name), value); }
 
     private:
+        // Номер параметра шейдера по имени. Спрашивать его у драйвера на каждый вызов дорого
+        // (в комнате тысячи кусков, у каждого десяток параметров), поэтому ответ запоминается.
+        // name должно жить всё время работы программы — это строки, записанные в коде.
+        [[nodiscard]] GLint location(std::string_view name) const
+        {
+            const auto [slot, isNew] = locations_.try_emplace(name, 0);
+            if (isNew)
+                slot->second = glGetUniformLocation(id_, std::string(name).c_str());
+            return slot->second;
+        }
+
         static GLuint compile(GLenum type, const char *source)
         {
             const auto shader = glCreateShader(type);
@@ -85,5 +95,6 @@ namespace viewer
         }
 
         GLuint id_ = 0;
+        mutable std::unordered_map<std::string_view, GLint> locations_;
     };
 } // namespace viewer

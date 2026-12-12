@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -49,13 +51,20 @@ namespace assets
             return out;
         }
 
-        // ресурс вида k с именем name, на который есть связь от parent; nullopt — нет такого
+        // Ресурс вида k с именем name, на который есть связь от parent; nullopt — нет такого.
+        // Регистр букв не важен, как и в самих пакетах: один материал зовёт текстуру "CI_RoadDmg_diff",
+        // другой — "ci_roaddmg_diff", а ресурс один и в списке записан под тем именем, что встретилось первым.
         [[nodiscard]] std::optional<std::size_t> child(std::size_t parent, AssetKind k, std::string_view name) const
         {
             for (const auto &link : links)
-                if (link.from == parent && assets[link.to].kind == k && assets[link.to].name == name)
+                if (link.from == parent && assets[link.to].kind == k && sameName(assets[link.to].name, name))
                     return link.to;
             return std::nullopt;
+        }
+
+        [[nodiscard]] static bool sameName(std::string_view a, std::string_view b) noexcept
+        {
+            return std::ranges::equal(a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
         }
 
         // номера ресурсов вида k, от которых есть связь к ресурсу child

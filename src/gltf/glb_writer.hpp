@@ -26,6 +26,12 @@ namespace gltf
         std::optional<std::size_t> emissiveTexture;
         bool alphaCutout = false; // альфа цвета вырезает дырки (волосы, рваная ткань)
         bool doubleSided = false;
+        // цвет, на который умножается текстура (без неё — сам цвет), и непрозрачность: вода (0.117 0.119 0.122 0.9)
+        std::array<float, 4> baseColor{1, 1, 1, 1};
+        bool alphaBlend = false; // полупрозрачный: сквозь него видно дно (вода)
+        float roughness = 0.8f;  // 0 — зеркало (вода), 1 — матовый
+        // JSON-объект extras как есть: то, чего в glTF нет, — слои земли {"ds2TerrainLayers":[{"texture":3,"scale":200}]}
+        std::string extras;
     };
 
     // Один кусок меша с одним материалом. Числа — номера accessor'ов из GlbWriter::add*.
@@ -35,8 +41,10 @@ namespace gltf
         std::size_t normals = 0;
         std::size_t texcoords = 0;
         std::optional<std::size_t> tangents; // по 4 числа: направление и знак битангенты (±1)
+        std::optional<std::size_t> colors;   // COLOR_0, по 4 числа: у земли — веса её материалов
         std::size_t indices = 0;
         std::optional<std::size_t> material;
+        std::optional<std::size_t> texcoords1; // TEXCOORD_1: вторые UV — у смешивания двух текстур (material/vertex_blend.hpp)
     };
 
     // Собирает файл .glb (двоичный glTF 2.0): один файл, внутри и геометрия, и картинки.
@@ -110,8 +118,11 @@ namespace gltf
 
         std::size_t addMaterial(const MaterialInfo &m)
         {
-            std::string json = std::format(R"({{"name":{},"pbrMetallicRoughness":{{"metallicFactor":0,"roughnessFactor":0.8)",
-                                           quote(m.name));
+            std::string json = std::format(R"({{"name":{},"pbrMetallicRoughness":{{"metallicFactor":0,"roughnessFactor":{})",
+                                           quote(m.name), m.roughness);
+            if (m.baseColor != std::array<float, 4>{1, 1, 1, 1})
+                json += std::format(R"(,"baseColorFactor":[{},{},{},{}])", m.baseColor[0], m.baseColor[1], m.baseColor[2],
+                                    m.baseColor[3]);
             if (m.baseColorTexture)
                 json += std::format(R"(,"baseColorTexture":{{"index":{}}})", *m.baseColorTexture);
             json += "}";
@@ -119,10 +130,14 @@ namespace gltf
                 json += std::format(R"(,"normalTexture":{{"index":{}}})", *m.normalTexture);
             if (m.emissiveTexture)
                 json += std::format(R"(,"emissiveTexture":{{"index":{}}},"emissiveFactor":[1,1,1])", *m.emissiveTexture);
-            if (m.alphaCutout)
+            if (m.alphaBlend)
+                json += R"(,"alphaMode":"BLEND")";
+            else if (m.alphaCutout)
                 json += R"(,"alphaMode":"MASK","alphaCutoff":0.5)";
             if (m.doubleSided)
                 json += R"(,"doubleSided":true)";
+            if (!m.extras.empty())
+                json += R"(,"extras":)" + m.extras;
             materials_.push_back(json + "}");
             return materials_.size() - 1;
         }
@@ -137,6 +152,10 @@ namespace gltf
                                     p.positions, p.normals, p.texcoords);
                 if (p.tangents)
                     json += std::format(R"(,"TANGENT":{})", *p.tangents);
+                if (p.colors)
+                    json += std::format(R"(,"COLOR_0":{})", *p.colors);
+                if (p.texcoords1)
+                    json += std::format(R"(,"TEXCOORD_1":{})", *p.texcoords1);
                 json += std::format(R"(}},"indices":{})", p.indices);
                 if (p.material)
                     json += std::format(R"(,"material":{})", *p.material);
@@ -147,9 +166,20 @@ namespace gltf
         }
 
         // узел сцены с мешем; все узлы — дети одного корневого
+        // узел сцены с мешем, стоящий как записан
         void addNode(std::string_view name, std::size_t mesh)
         {
             nodes_.push_back(std::format(R"({{"name":{},"mesh":{}}})", quote(name), mesh));
+        }
+
+        // Узел сцены с мешем и своим местом: matrix — 16 чисел по столбцам (перенос, поворот, масштаб).
+        // Один меш можно поставить в сцену много раз — геометрия в файле при этом одна.
+        void addNode(std::string_view name, std::size_t mesh, std::span<const float, 16> matrix)
+        {
+            std::string numbers;
+            for (std::size_t i = 0; i < matrix.size(); ++i)
+                numbers += (i ? "," : "") + std::format("{}", matrix[i]);
+            nodes_.push_back(std::format(R"({{"name":{},"mesh":{},"matrix":[{}]}})", quote(name), mesh, numbers));
         }
 
         [[nodiscard]] std::size_t nodeCount() const noexcept { return nodes_.size(); }

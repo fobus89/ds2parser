@@ -13,26 +13,48 @@
 
 #include "manifest.hpp"
 #include "scripts_obsp.hpp"
+#include "areas.hpp"
 #include "catalog_entry.hpp"
+#include "worlds.hpp"
 
 namespace catalog
 {
-    // Каталог моделей: объединяет scripts.obsp и manifest.bin.
+    // Каталог всего, что можно открыть: модели (scripts.obsp + manifest.bin), комнаты (пакеты окружения)
+    // и локации (комнаты одного места по worlds.bin).
     //
     //   const catalog::Catalog cat{"scripts.obsp", "manifest.bin"};
     //   for (const auto *e : cat.search("death"))
     //       std::println("{}: {} + {} частей", e->name, e->visual, e->attachments.size());
     //
     // Описание класса ищется так: своё (ссылкой или внутри класса), иначе — у родителя,
-    // и так вверх по цепочке. В каталог попадают описания, у которых есть Visual или
-    // AttachVisuals, плюс такие описания, на которые не ссылается ни один класс.
+    // и так вверх по цепочке. В каталог попадают описания, у которых есть Visual, список Visuals или
+    // AttachVisuals, плюс такие описания, на которые не ссылается ни один класс,
+    // плюс комнаты — пакеты из manifest.bin с путём "environments".
     class Catalog
     {
     public:
-        Catalog(const std::filesystem::path &scriptsPath, const std::filesystem::path &manifestPath)
+        // worldsPath — worlds.bin: из него берутся локации. Не задан или не читается — каталог будет без локаций.
+        Catalog(const std::filesystem::path &scriptsPath, const std::filesystem::path &manifestPath,
+                const std::filesystem::path &worldsPath = {})
             : scripts_{scriptsPath}, manifest_{manifestPath}
         {
             build();
+            if (!worldsPath.empty())
+                addAreas(worldsPath);
+            sort();
+        }
+
+        // комнаты локации — записи каталога (у модели и комнаты список пуст)
+        [[nodiscard]] std::vector<const Entry *> rooms(const Entry &area) const
+        {
+            std::vector<const Entry *> out;
+            if (area.kind != Entry::Kind::Area)
+                return out;
+            for (const auto &name : area.attachments)
+                for (const auto &e : entries_)
+                    if (e.kind == Entry::Kind::Room && e.name == name)
+                        out.push_back(&e);
+            return out;
         }
 
         [[nodiscard]] const obsp::ScriptsObsp &scripts() const noexcept { return scripts_; }
@@ -43,6 +65,8 @@ namespace catalog
         // Читается заново при каждом вызове — в памяти каталога хранятся только строки.
         [[nodiscard]] std::optional<obsp::bod::Document> description(const Entry &e) const
         {
+            if (e.kind != Entry::Kind::Model)
+                return std::nullopt; // описания комнаты — в её пакете, не в scripts.obsp; у локации их нет
             if (!e.classRecord)
                 return scripts_.bod(*e.descriptionRecord);
             auto desc = resolve(*e.classRecord);
@@ -72,6 +96,8 @@ namespace catalog
         }
 
     private:
+        static constexpr std::string_view kRoomPath = "environments"; // путь пакетов-комнат в manifest.bin
+
         struct Description
         {
             obsp::bod::Document document;
@@ -120,7 +146,61 @@ namespace catalog
             return std::nullopt;
         }
 
-        // Visual и AttachVisuals корневого объекта описания; false — их нет
+        // 4. Локации: комнаты одного места — по территориям игры (scripts.obsp) и по worlds.bin
+        void addAreas(const std::filesystem::path &worldsPath)
+        {
+            try
+            {
+                const world::Worlds worlds{worldsPath};
+                const auto hasRoom = [this](std::string_view name) {
+                    const auto *pkg = manifest_.findPackage(name);
+                    return pkg && pkg->inArchive() && manifest_.path(*pkg).path == kRoomPath;
+                };
+                for (auto &area : world::areas(worlds, world::territories(scripts_), hasRoom))
+                {
+                    Entry e;
+                    e.kind = Entry::Kind::Area;
+                    e.name = std::move(area.name);
+                    e.descriptionClass = std::move(area.code);
+                    e.attachments = std::move(area.rooms);
+                    e.objectRooms = std::move(area.objectRooms);
+                    entries_.push_back(std::move(e));
+                }
+            }
+            catch (const std::exception &ex)
+            {
+                diagnostics_.push_back(std::string("worlds.bin: ") + ex.what());
+            }
+        }
+
+        void sort()
+        {
+            std::ranges::sort(entries_, [](const Entry &a, const Entry &b) {
+                const auto x = lower(a.name), y = lower(b.name);
+                if (x != y)
+                    return x < y;
+                const auto *ra = a.record(), *rb = b.record();
+                return ra && rb ? ra->fullName < rb->fullName : ra < rb;
+            });
+        }
+
+        // Список видов предмета, у которого нет одного Visual: первым идёт целый, дальше — разбитый.
+        //   Visuals = <VisualList> Visuals = [ <VisualDesc> ID = 0, VisualName = "Z1_Prop_Crate_A_BR",
+        //                                      <VisualDesc> ID = 1, VisualName = "Z1_Prop_Crate_A_DS" ]
+        // Так описаны ящики, горшки и бочки (253 класса). Возвращает имя первого вида; пусто — списка нет.
+        static std::string firstOfVisuals(const obsp::bod::Document &doc, const obsp::bod::Object &root)
+        {
+            const auto *holder = root.find("Visuals");
+            const auto *list = holder ? doc.resolve(*holder) : nullptr;
+            const auto *visuals = list ? list->find("Visuals") : nullptr;
+            if (!visuals || visuals->items.empty())
+                return {};
+            const auto *first = doc.resolve(visuals->items.front());
+            const auto *name = first ? first->find("VisualName") : nullptr;
+            return name && name->isText() ? name->text : std::string{};
+        }
+
+        // Visual (или первый из Visuals) и AttachVisuals корневого объекта описания; false — их нет
         static bool readVisuals(const obsp::bod::Document &doc, Entry &e)
         {
             const auto *root = doc.rootObject();
@@ -129,6 +209,8 @@ namespace catalog
             e.descriptionClass = root->className.name;
             if (const auto *v = root->find("Visual"); v && v->isText())
                 e.visual = v->text;
+            if (e.visual.empty())
+                e.visual = firstOfVisuals(doc, *root);
             if (const auto *a = root->find("AttachVisuals"))
                 for (const auto &item : a->items)
                     if (item.isText())
@@ -192,10 +274,17 @@ namespace catalog
                 }
             }
 
-            std::ranges::sort(entries_, [](const Entry &a, const Entry &b)
-                              {
-            const auto x = lower(a.name), y = lower(b.name);
-            return x != y ? x < y : a.record().fullName < b.record().fullName; });
+            // 3. Комнаты: пакеты окружения. Их содержимое каталог не читает — только имена из manifest.bin
+            for (const auto &pkg : manifest_.packages())
+                if (pkg.inArchive() && manifest_.path(pkg).path == kRoomPath)
+                {
+                    Entry e;
+                    e.kind = Entry::Kind::Room;
+                    e.name = pkg.name;
+                    e.descriptionClass = "комната";
+                    e.package = &pkg;
+                    entries_.push_back(std::move(e));
+                }
         }
 
         obsp::ScriptsObsp scripts_;

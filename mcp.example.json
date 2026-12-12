@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ds2parser": {
+      "command": "/Users/xotamxudoyberganov/dev/cpp/ds2parser/build/Release/ds2parser",
+      "args": ["--mcp"]
+    }
+  }
+}

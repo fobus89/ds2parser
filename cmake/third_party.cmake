@@ -1,4 +1,4 @@
-# Сторонние библиотеки вьювера. Скачиваются один раз при первой настройке сборки
+# Сторонние библиотеки и программы вьювера. Скачиваются один раз при первой настройке сборки
 # (нужен интернет) и дальше лежат в build/.../_deps.
 include(FetchContent)
 
@@ -34,3 +34,26 @@ target_link_libraries(imgui PUBLIC glfw)
 file(WRITE ${CMAKE_BINARY_DIR}/glad_gl.c "#define GLAD_GL_IMPLEMENTATION\n#include <glad/gl.h>\n")
 add_library(glad STATIC ${CMAKE_BINARY_DIR}/glad_gl.c)
 target_include_directories(glad SYSTEM PUBLIC ${glfw_SOURCE_DIR}/deps)
+
+# Real-ESRGAN — нейросеть для улучшения текстур. Это не библиотека, а готовая программа
+# realesrgan-ncnn-vulkan с папкой моделей: вьювер запускает её отдельным процессом (src/upscale).
+# Архив ~50 МБ. Считает на видеокарте; на Маке Vulkan уже внутри программы (MoltenVK), ставить ничего не нужно.
+if(APPLE)
+    set(realesrgan_system macos)
+    set(realesrgan_hash e0ad05580abfeb25f8d8fb55aaf7bedf552c375b5b4d9bd3c8d59764d2cc333a)
+elseif(UNIX)
+    set(realesrgan_system ubuntu)
+    set(realesrgan_hash e5aa6eb131234b87c0c51f82b89390f5e3e642b7b70f2b9bbe95b6a285a40c96)
+endif()
+if(realesrgan_system)
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW) # время файлов — момент распаковки
+    endif()
+    FetchContent_Declare(realesrgan
+        URL https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-${realesrgan_system}.zip
+        URL_HASH SHA256=${realesrgan_hash})
+    FetchContent_MakeAvailable(realesrgan)
+    # в архиве у программы нет права на запуск
+    file(CHMOD ${realesrgan_SOURCE_DIR}/realesrgan-ncnn-vulkan
+        PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+endif()

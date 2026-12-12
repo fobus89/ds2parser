@@ -9,12 +9,14 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "asset.hpp"
 #include "asset_kind.hpp"
 #include "bod_document.hpp"
 #include "catalog.hpp"
+#include "helper_shader.hpp"
 #include "material.hpp"
 #include "media.hpp"
 #include "mesh.hpp"
@@ -36,9 +38,11 @@ namespace assets
     //   меш      ─Part::materials (MeshID)─────→ BOD Material
     //   материал ─TextureParameter.Value───────→ DDS
     //   модель   ─AnimationArray.AnimationLists→ AnimationList (scripts.obsp) ─AnimationName→ ANM
+    //   комната  ─ресурсы glomm_0, glomm_1...───→ описания; их Visuals: MeshName + Checksum (пакет) → меш
     //
     // Ресурс ищется в своём пакете, потом в зависимостях пакета (manifest.bin), потом по индексу
-    // всего архива — и берётся оттуда, только если имя встречается ровно в одном пакете.
+    // всего архива — и берётся оттуда, если имя ровно в одном пакете или (кроме текстур) один вариант лежит
+    // в строгом большинстве пакетов с ресурсом нужного вида.
     // Читается только то, что нужно для выбранного: для Animations меши не трогаются,
     // для Textures описания, меши и материалы читаются, но в результат не попадают.
     // У меша читается только начало (описания частей) — вершины остаются нетронутыми.
@@ -61,10 +65,14 @@ namespace assets
             Run run;
             run.out.model = &model;
             run.what = what;
+            if (model.kind == catalog::Entry::Kind::Area)
+                return std::move(run.out); // у локации своих ресурсов нет: они у её комнат (Catalog::rooms)
             if (!model.package)
                 throw std::runtime_error("assets: у модели " + model.name + " нет пакета в manifest.bin");
 
-            if (has(what, Select::Descriptions | Select::Meshes | Select::Materials | Select::Textures))
+            if (model.kind == catalog::Entry::Kind::Room)
+                joinRoom(run);
+            else if (has(what, Select::Descriptions | Select::Meshes | Select::Materials | Select::Textures))
             {
                 std::vector<std::string> parts{model.visual};
                 parts.insert(parts.end(), model.attachments.begin(), model.attachments.end());
@@ -72,19 +80,48 @@ namespace assets
                     if (!part.empty())
                         joinPart(run, part);
             }
-            if (has(what, Select::Animations))
+            joinLaterTextures(run);
+            if (has(what, Select::Animations) && model.kind == catalog::Entry::Kind::Model)
                 joinAnimations(run);
+            return std::move(run.out);
+        }
+
+        // Предмет, расставленный в мире (world::Placement класса StaticObject): описание Object3D
+        // с именем objectName в пакете packageId и всё, что от него тянется. model в результате пуст.
+        [[nodiscard]] ModelAssets selectObject(std::uint16_t packageId, std::string_view objectName, Select what)
+        {
+            Run run;
+            run.what = what;
+            const auto *package = cat_.manifest().findPackage(packageId);
+            const auto description =
+                package ? findNear(*package, objectName, upak::ResourceKind::Bod, classIs("Object3D")) : std::nullopt;
+            if (!description)
+                run.out.missing.push_back("описание предмета " + std::string(objectName));
+            else
+                joinDescription(run, *description, std::string(objectName), description->package->name);
+            joinLaterTextures(run);
             return std::move(run.out);
         }
 
     private:
         static constexpr std::size_t kNotSelected = static_cast<std::size_t>(-1);
+        static constexpr std::string_view kRoomDescriptionName = "glomm_";
 
         struct Run
         {
             ModelAssets out;
             Select what = Select::None;
             std::unordered_map<const upak::ResourceEntry *, std::size_t> seen; // ресурс → номер в результате
+            std::vector<const manifest::PackageEntry *> packages;               // пакеты, из которых уже что-то взято
+
+            // Текстура, имя которой есть в нескольких пакетах: её ищут в конце, когда известны все пакеты модели.
+            struct LaterTexture
+            {
+                std::string name;
+                std::string materialName;
+                std::size_t materialIndex = 0;
+            };
+            std::vector<LaterTexture> later;
         };
 
         using Predicate = std::function<bool(std::span<const unsigned char>)>;
@@ -94,6 +131,8 @@ namespace assets
         std::size_t add(Run &run, AssetKind kind, std::string name, std::string via, const upak::FoundResource &res,
                         std::size_t parent = kNotSelected)
         {
+            if (std::ranges::find(run.packages, res.package) == run.packages.end())
+                run.packages.push_back(res.package);
             if (!has(run.what, selectFor(kind)))
                 return kNotSelected;
             auto [it, isNew] = run.seen.try_emplace(res.entry, run.out.assets.size());
@@ -105,10 +144,12 @@ namespace assets
         }
 
         // Ресурс по имени и типу: в pkg, затем в его зависимостях из manifest.bin,
-        // затем по индексу всего архива (если имя есть ровно в одном пакете).
-        // accept — дополнительная проверка данных (например, класс BOD).
+        // затем по индексу всего архива (имя ровно в одном пакете или вариант строгого большинства пакетов).
+        // accept — дополнительная проверка данных (например, класс BOD); byMajority = false — без правила большинства
+        // (для текстур: их тёзок выбирает joinLaterTextures по пакетам, из которых модель уже что-то взяла).
         std::optional<upak::FoundResource> findNear(const manifest::PackageEntry &pkg, std::string_view name,
-                                                    upak::ResourceKind kind, const Predicate &accept = {})
+                                                    upak::ResourceKind kind, const Predicate &accept = {},
+                                                    bool byMajority = true)
         {
             const auto look = [&](const manifest::PackageEntry &p) -> std::optional<upak::FoundResource>
             {
@@ -129,11 +170,73 @@ namespace assets
                 if (auto r = look(*dep))
                     return r;
 
-            // По индексу всего архива — только если имя встречается ровно в одном пакете.
-            // Если пакетов несколько, не гадаем (и не распаковываем их все ради проверки).
-            if (const auto owners = media_.packagesWith(name); owners.size() == 1)
+            // По индексу всего архива: имя ровно в одном пакете — берём оттуда. Пакетов несколько — берём
+            // вариант, который лежит в строгом большинстве пакетов (одинаковый байт в байт); нет большинства —
+            // не гадаем. Пример: материал Z1_MetalStrip&Z1_BlackRock01 у меша vfx_makerpipes_lava (лавовые трубы
+            // TheScar). В пакете меша zone01_makerpipes под этим именем лежит ANM, BOD Material — в 5 других пакетах,
+            // не в зависимостях: 3 одинаковых (zone01_ld, zone01_md01_rm07, zone01_ld_tn04) и 2 с другим
+            // SpecularColor2 — (0, 0, 0, 1) вместо (1, 1, 1, 1) (zone01_ld_rm00, zone01_ld_rm11); берётся первый.
+            const auto owners = media_.packagesWith(name);
+            if (owners.size() == 1)
                 return look(*owners.front());
+            if (!byMajority)
+                return std::nullopt;
+            std::vector<std::pair<upak::FoundResource, int>> variants;
+            int total = 0;
+            for (const auto *owner : owners)
+            {
+                auto r = look(*owner);
+                if (!r)
+                    continue;
+                ++total;
+                const auto same = std::ranges::find_if(variants, [&](const auto &v) {
+                    return std::ranges::equal(v.first.data(), r->data());
+                });
+                if (same != variants.end())
+                    ++same->second;
+                else
+                    variants.emplace_back(*r, 1);
+            }
+            for (const auto &[resource, count] : variants)
+                if (2 * count > total)
+                    return resource;
             return std::nullopt;
+        }
+
+        // Текстуры, отложенные из-за тёзок в нескольких пакетах (Run::later). Теперь все пакеты модели
+        // известны: берём тот пакет с таким именем, из которого модель уже что-то взяла, или его зависимость.
+        //   CI_RoadDmg_diff (асфальт Земли) лежит в zone03_ci_common и в dlc03_modulardungeon_common;
+        //   комната Земли берёт меши из пакетов zone03_*, а они зависят от zone03_ci_common.
+        void joinLaterTextures(Run &run)
+        {
+            for (const auto &texture : run.later)
+            {
+                const auto *owner = familiar(run, media_.packagesWith(texture.name));
+                const auto found = owner ? media_.find(*owner, texture.name, upak::ResourceKind::Dds) : std::nullopt;
+                if (found)
+                    add(run, AssetKind::Texture, texture.name, texture.materialName, *found, texture.materialIndex);
+                else
+                    run.out.missing.push_back("текстура " + texture.name + " (материал " + texture.materialName + ")");
+            }
+            run.later.clear();
+        }
+
+        // Из нескольких пакетов — тот, что модели знаком: из него уже что-то взято, или он зависимость такого.
+        // nullptr — знакомых нет или больше одного: тогда не гадаем.
+        const manifest::PackageEntry *familiar(const Run &run, std::span<const manifest::PackageEntry *const> owners) const
+        {
+            const manifest::PackageEntry *found = nullptr;
+            for (const auto *owner : owners)
+            {
+                const bool known = std::ranges::any_of(run.packages, [&](const manifest::PackageEntry *used) {
+                    return used == owner || std::ranges::contains(media_.dependencies(*used), owner);
+                });
+                if (known && found)
+                    return nullptr;
+                if (known)
+                    found = owner;
+            }
+            return found;
         }
 
         // "armor/base_bodya" → пакет armor и имя base_bodya; "death" → пакет модели.
@@ -211,6 +314,58 @@ namespace assets
             }
         }
 
+        // Комната: её описания — ресурсы glomm_0, glomm_1, ... в пакете комнаты (все — Object3D).
+        //   glomm_0 — стены и пол: один меш "glomm" в том же пакете, узлы стоят в координатах мира;
+        //   glomm_1 и дальше — расставленные предметы: строки Visuals называют общий меш (MeshName)
+        //   и пакет, где он лежит (Checksum), а узел RefNode задаёт место. Один меш стоит во многих местах.
+        void joinRoom(Run &run)
+        {
+            const auto &room = *run.out.model->package;
+            for (std::size_t number = 0;; ++number)
+            {
+                const auto name = std::string(kRoomDescriptionName) + std::to_string(number);
+                const auto description = media_.find(room, name, upak::ResourceKind::Bod);
+                if (!description)
+                    break;
+                joinDescription(run, *description, name, room.name);
+            }
+        }
+
+        // Описание Object3D и его меши: строки Visuals называют меш (MeshName) и пакет, где он лежит
+        // (Checksum; не указан — ищем от пакета описания).
+        void joinDescription(Run &run, const upak::FoundResource &description, const std::string &name,
+                             const std::string &via)
+        {
+            const auto descriptionIndex = add(run, AssetKind::Description, name, via, description);
+            if (!has(run.what, Select::Meshes | Select::Materials | Select::Textures))
+                return;
+
+            FileReader r{description.data()};
+            const auto visuals = readPartVisuals(obsp::bod::Document::parse(r));
+            // пакет, от которого искать меш, и имя меша — без повторов
+            std::vector<std::pair<const manifest::PackageEntry *, std::string>> wanted;
+            for (const auto &visual : visuals)
+            {
+                const auto *owner = visual.packageId != 0 ? cat_.manifest().findPackage(visual.packageId) : nullptr;
+                std::pair key{owner ? owner : description.package, visual.meshName};
+                if (std::ranges::find(wanted, key) == wanted.end())
+                    wanted.push_back(std::move(key));
+            }
+
+            for (const auto &[owner, meshName] : wanted)
+            {
+                const auto found = findNear(*owner, meshName, upak::ResourceKind::Raw, mesh::Mesh::looksLike);
+                if (!found)
+                {
+                    run.out.missing.push_back("меш " + meshName + " (" + name + ")");
+                    continue;
+                }
+                const auto meshIndex = add(run, AssetKind::Mesh, meshName, found->package->name, *found, descriptionIndex);
+                if (has(run.what, Select::Materials | Select::Textures))
+                    joinMaterials(run, meshName, *found, meshIndex, visuals);
+            }
+        }
+
         // материалы тех частей меша, которые названы в описании (нет описания — всех частей)
         void joinMaterials(Run &run, const std::string &meshName, const upak::FoundResource &found,
                            std::size_t meshIndex, const std::vector<PartVisual> &visuals)
@@ -220,7 +375,7 @@ namespace assets
             for (std::size_t i = 0; i < parsed.parts.size(); ++i)
             {
                 const bool used = visuals.empty() || std::ranges::any_of(visuals, [&](const PartVisual &v) {
-                                      return v.meshId == i && v.meshName == meshName;
+                                      return v.meshId == i && ModelAssets::sameName(v.meshName, meshName);
                                   });
                 if (!used)
                     continue;
@@ -248,12 +403,20 @@ namespace assets
         {
             FileReader r{res.data()};
             const material::Material parsed{obsp::bod::Document::parse(r)};
-            for (const auto &[parameter, texture] : parsed.textures)
+            for (std::size_t i = 0; i < parsed.textures.size(); ++i)
             {
-                if (texture.empty())
-                    continue;
-                if (const auto t = findNear(*res.package, texture, upak::ResourceKind::Dds))
+                const auto &texture = parsed.textures[i].second;
+                if (texture.empty() || material::isGreyPlaneTexture(texture))
+                    continue; // серую плоскость-заглушку никто не рисует: её текстуру и не ищем
+                // материал называет пакет текстуры (PackageID); не назвал или пакета нет — ищем от своего
+                const auto *owner = parsed.texturePackages[i] != 0 ? cat_.manifest().findPackage(parsed.texturePackages[i])
+                                                                   : nullptr;
+                // тёзки текстур решает joinLaterTextures по пакетам самой модели, а не большинство по всему архиву
+                if (const auto t = findNear(owner && media_.holds(*owner) ? *owner : *res.package, texture,
+                                            upak::ResourceKind::Dds, {}, false))
                     add(run, AssetKind::Texture, texture, materialName, *t, materialIndex);
+                else if (media_.packagesWith(texture).size() > 1)
+                    run.later.push_back({texture, materialName, materialIndex}); // тёзки: решим в конце (joinLaterTextures)
                 else
                     run.out.missing.push_back("текстура " + texture + " (материал " + materialName + ")");
             }

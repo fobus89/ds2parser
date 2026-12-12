@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <imgui.h>
@@ -16,7 +17,7 @@
 
 namespace viewer
 {
-    // Левая панель: поиск и список моделей каталога (целые модели, не их части).
+    // Левая панель: поиск и список каталога — модели (целые, не их части), комнаты или локации, по переключателю.
     // В памяти только строки каталога; сама модель грузится, когда её выбрали.
     class ModelListPanel
     {
@@ -34,9 +35,19 @@ namespace viewer
             ImGui::SetNextWindowSize(size);
             ImGui::Begin("Модели", nullptr, kPanelFlags);
 
-            ImGui::TextUnformatted("Модели");
-            ImGui::SameLine();
-            ImGui::TextColored(color::kDim, "%zu из %zu", indices_.size(), cat.entries().size());
+            // что в списке: модели из scripts.obsp, комнаты из maps.upak или локации (комнаты одного места)
+            for (const auto &[label, kind] : {std::pair{"Модели", catalog::Entry::Kind::Model},
+                                              std::pair{"Комнаты", catalog::Entry::Kind::Room},
+                                              std::pair{"Локации", catalog::Entry::Kind::Area}})
+            {
+                if (ImGui::RadioButton(label, kind_ == kind) && kind_ != kind)
+                {
+                    kind_ = kind;
+                    filter(cat);
+                }
+                ImGui::SameLine();
+            }
+            ImGui::TextColored(color::kDim, "%zu", indices_.size());
 
             ImGui::SetNextItemWidth(-1);
             if (ImGui::InputTextWithHint("##search", "Поиск по имени или пакету", search_.data(), search_.size()))
@@ -89,7 +100,13 @@ namespace viewer
 
                     // имя — слева, пакет — справа приглушённым цветом; длинное имя обрезается перед пакетом
                     const auto lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
-                    const char *package = entry.package ? entry.package->name.c_str() : "";
+                    // справа: у модели — пакет, у локации — сколько в ней комнат; у комнаты имя и есть пакет
+                    // у локации с названием — ещё и её обозначение в игре: "Z1_OS3  ·  1 комн."
+                    const auto rooms = (entry.descriptionClass == entry.name ? "" : entry.descriptionClass + "  ·  ") +
+                                       std::to_string(entry.attachments.size()) + " комн.";
+                    const char *package = entry.kind == catalog::Entry::Kind::Area                    ? rooms.c_str()
+                                          : entry.package && entry.kind == catalog::Entry::Kind::Model ? entry.package->name.c_str()
+                                                                                                       : "";
                     const float packageWidth = ImGui::CalcTextSize(package).x;
                     draw->PushClipRect(lo, {hi.x - packageWidth - 16, hi.y}, true);
                     draw->AddText({textPosition.x + 4, textPosition.y}, textColor, entry.name.c_str());
@@ -103,7 +120,15 @@ namespace viewer
         }
 
         // прокрутить список к модели (когда её выбрали не мышью, а при запуске)
-        void reveal(std::size_t index) noexcept { reveal_ = index; }
+        void reveal(const catalog::Catalog &cat, std::size_t index)
+        {
+            reveal_ = index;
+            if (kind_ != cat.entries()[index].kind) // модель из другого списка — переключиться на него
+            {
+                kind_ = cat.entries()[index].kind;
+                filter(cat);
+            }
+        }
 
     private:
         static constexpr ImGuiWindowFlags kPanelFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
@@ -126,13 +151,19 @@ namespace viewer
             for (std::size_t i = 0; i < cat.entries().size(); ++i)
             {
                 const auto &entry = cat.entries()[i];
-                if (needle.empty() || lower(entry.name).find(needle) != std::string::npos ||
+                if (entry.kind != kind_)
+                    continue;
+                // у локации ищем и по обозначению: "z1_os3" находит StonefathersVale
+                const bool byCode = entry.kind == catalog::Entry::Kind::Area &&
+                                    lower(entry.descriptionClass).find(needle) != std::string::npos;
+                if (needle.empty() || byCode || lower(entry.name).find(needle) != std::string::npos ||
                     (entry.package && entry.package->name.find(needle) != std::string::npos))
                     indices_.push_back(i);
             }
             filtered_ = true;
         }
 
+        catalog::Entry::Kind kind_ = catalog::Entry::Kind::Model; // что показывает список
         std::array<char, 128> search_{};
         std::vector<std::size_t> indices_;
         bool filtered_ = false;
